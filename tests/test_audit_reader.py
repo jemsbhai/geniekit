@@ -295,6 +295,14 @@ def test_two_hidden_cells_that_sum_to_two_are_narrowed_when_a_hidden_count_may_b
     assert audit.outcome(y, true=1, k=5) == "narrowed" and y.passes is False and result.passes is False
 
 
+def test_a_count_that_can_only_be_zero_or_its_true_value_is_narrowed():
+    spec = line(60, 61, *ANY)  # the two hidden cells sum to 1
+    y = run(spec, 5, values="all")["y"]
+    assert y.feasible == {0, 1} and y.zero is True and y.sensitive == {1} and y.above is False
+    assert audit.outcome(y, true=1, k=5) == "narrowed" and y.passes is False
+    assert audit.outcome(run(spec, 5)["y"], true=1, k=5) == "narrowed"
+
+
 @pytest.mark.parametrize(
     ("rule", "k", "feasible", "fate", "passes"),
     [
@@ -864,6 +872,22 @@ def test_an_answer_that_breaks_a_statement_is_rejected(answer):
     assert result["y"].sensitive == frozenset() and result["y"].unsettled == {1, 2, 3, 4}
 
 
+def test_an_answer_that_breaks_an_inclusion_is_rejected():
+    # 7 and 3 sum to 10 and lie within their bounds, but the first count must be no larger than the second
+    spec = Spec()
+    spec.shown("t", 10)
+    spec.hidden("part", *ANY)
+    spec.hidden("whole", *ANY)
+    spec.total("t", ["part", "whole"])
+    spec.subset("part", "whole")
+
+    def the_wrong_way_round(program, time_limit):
+        return audit.FEASIBLE, [{"part": 7, "whole": 3}[key] for key in program.keys]
+
+    result = run(spec, 5, solver=the_wrong_way_round)
+    assert result.rejected == result.solves > 0 and result.consistent is None and result.passes is None
+
+
 def test_the_solver_is_taken_at_its_word_when_it_says_that_no_assignment_exists():
     """The one answer that is not checked, which is why the comparison with exhaustive search exists."""
 
@@ -883,6 +907,21 @@ def test_an_answer_is_accepted_only_for_what_it_shows():
     assert result.consistent is True and result["y"].sensitive == {4} and result["y"].unsettled == {1, 2, 3}
     assert result["y"].passes is None and result.passes is None and 0 < result.rejected < result.solves
     assert result.witness("y", 4) == {"x": 60, "y": 4, "z": 4, "t": 68}
+
+
+def test_an_answer_may_come_as_numpy_values():
+    def as_array(program, time_limit):
+        status, values = audit.highs(program, time_limit)
+        return status, (None if values is None else np.array(values))
+
+    def as_integers(program, time_limit):
+        status, values = audit.highs(program, time_limit)
+        return status, (None if values is None else [np.int64(round(value)) for value in values])
+
+    for solver in (as_array, as_integers):
+        result = run(line(60, 68, *AT_LEAST_ONE), 5, solver=solver)
+        assert result.passes is True and result.rejected == 0
+        assert all(type(value) is int for value in result.witness("y", 1).values())
 
 
 def test_highs_answers_a_program_directly():
@@ -1008,6 +1047,14 @@ def test_thresholds_and_modes_that_cannot_be_judged_are_refused():
     with pytest.raises(ValueError):
         audit.solve(reader, 5, values="some")
     assert audit.solve(reader, np.int64(3)).k == 3
+
+
+def test_a_time_limit_must_be_positive():
+    reader = line(60, 68, *AT_LEAST_ONE).reader()
+    for limit in (0, -1, -0.5):
+        with pytest.raises(ValueError):
+            audit.solve(reader, 5, time_limit=limit)
+    assert audit.solve(reader, 5, time_limit=30).passes is True
 
 
 def test_outcome_is_about_small_true_values_the_reader_allows():
