@@ -24,7 +24,13 @@ from geniekit.lot.regimens import KEYS, progression_events
 
 from .genomics import gene_flags, msi_mmr_status
 
-__all__ = ["DAYS_PER_MONTH", "analytic_table", "first_line_failure", "metastasis_sites"]
+__all__ = [
+    "DAYS_PER_MONTH",
+    "analytic_table",
+    "first_index_cancers",
+    "first_line_failure",
+    "metastasis_sites",
+]
 
 DAYS_PER_MONTH = 30.4  # the GENIE BPC convention for the *_mos variables
 DAYS_PER_YEAR = 365.25
@@ -249,3 +255,22 @@ def analytic_table(
         merged = out[["record_id"]].merge(status, on="record_id", how="left")
         out["msi_mmr"] = merged["msi_mmr"].fillna("not tested").astype("string").to_numpy()
     return out.reset_index(drop=True)
+
+
+def first_index_cancers(table: pd.DataFrame) -> pd.DataFrame:
+    """Keep one row per patient: the index cancer with the lowest sequence number.
+
+    ``table`` holds one row per index cancer, with the columns ``record_id`` and ``ca_seq``, as
+    :func:`analytic_table` returns it. The rows that are kept come in the order in which the patients
+    first appear, under a new index, and the table passed in is left as it is. A table with one row per
+    patient comes back unchanged. Of two rows of a patient with the same sequence number the first is
+    kept, and a row without a sequence number is kept only when the patient has no other.
+    """
+    sequence = pd.to_numeric(table["ca_seq"]).to_numpy(dtype=float, na_value=np.nan)
+    sequence = np.where(np.isnan(sequence), np.inf, sequence)
+    chosen: dict[object, int] = {}
+    for position, patient in enumerate(table["record_id"].tolist()):
+        held = chosen.get(patient)
+        if held is None or sequence[position] < sequence[held]:
+            chosen[patient] = position
+    return table.iloc[list(chosen.values())].reset_index(drop=True)

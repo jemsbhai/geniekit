@@ -25,7 +25,13 @@ patient-level frame the summaries use), :func:`frequency_table`,
 :func:`gene_flags` and :func:`msi_mmr_status`.
 """
 
-from .cohort import DAYS_PER_MONTH, analytic_table, first_line_failure, metastasis_sites
+from .cohort import (
+    DAYS_PER_MONTH,
+    analytic_table,
+    first_index_cancers,
+    first_line_failure,
+    metastasis_sites,
+)
 from .crc import CRC_COMBINED, CRC_GENES, CRC_VARIANTS, liver_metastasis_report
 from .disclosure import DisclosureControl, SafeTable, SuppressionRecord
 from .genomics import NONSYNONYMOUS, gene_flags, msi_mmr_status, sample_patients
@@ -54,6 +60,7 @@ __all__ = [
     "analytic_table",
     "chi_square",
     "early_failure_table",
+    "first_index_cancers",
     "first_line_failure",
     "fisher_exact",
     "flag_frequency_table",
