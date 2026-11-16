@@ -12,10 +12,10 @@ public cohorts without touching real data. Two layers are combined:
    them, and so on.
 2. **Coherence layer.** The columns that analyses depend on (identifiers,
    diagnosis age and stage, distant metastasis, survival and progression
-   fields, regimens with start and end intervals, imaging and oncologist
-   assessments, sequencing samples, genomic calls) are overwritten with a
-   simulated history per patient so that joins, time intervals and outcomes
-   are mutually consistent.
+   fields, regimens with start and end intervals and no route of
+   administration, imaging and oncologist assessments, sequencing samples,
+   genomic calls) are overwritten with a simulated history per patient so
+   that joins, time intervals and outcomes are mutually consistent.
 
 The simulation is arbitrary by design. Event rates, drug menus and gene
 frequencies are round numbers chosen to exercise code paths; they are not
@@ -645,6 +645,10 @@ class _Generator:
         trial = ["Yes" if "Investigational Drug" in r["drugs"] or rng.random() < 0.08 else "No" for r in regs]
         self._set(f, "drugs_ct_yn", pd.array(trial, dtype=object))
         self._set(f, "regimen_drugs", [", ".join(r["drugs"]) for r in regs])
+        if "drugs_admin" in f.columns:
+            # the route is released for non-standard administrations only, and every simulated regimen is
+            # systemic, so none has one
+            f["drugs_admin"] = pd.array([None] * len(f), dtype=object)
         start = np.array([r["start"] for r in regs])
         end = np.array([r["end"] for r in regs])
         dob_dx = np.array([p.dob_dx for p in ps], dtype=float)

@@ -127,6 +127,8 @@ def test_regimen_coherence(cohorts):
         assert data.truth["regimen_intent"][["record_id", "ca_seq", "regimen_number"]].equals(
             rg[["record_id", "ca_seq", "regimen_number"]].reset_index(drop=True)
         ) and set(data.truth["regimen_intent"]["intent"]) <= {"adjuvant", "line1", "line2", "line3", "line4"}
+        # every simulated regimen is systemic, so none has a route for a non-standard administration
+        assert "drugs_admin" not in rg.columns or rg["drugs_admin"].isna().all()
 
 
 def test_longitudinal_tables_and_samples(cohorts):
