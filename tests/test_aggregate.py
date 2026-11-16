@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import os
@@ -11,7 +12,7 @@ import pandas as pd
 import pytest
 
 from geniekit import aggregate, io, lot, synthetic
-from geniekit.aggregate import DisclosureControl, stats
+from geniekit.aggregate import DisclosureControl, policies, release, stats
 from geniekit.aggregate.summaries import _p
 from geniekit.io.cohort import CohortData
 
@@ -95,6 +96,24 @@ def test_disclosure_control_validation_and_percent():
     assert ctl.percent(2, 3) == "<5" and np.isnan(ctl.percent(1, 0))
     assert DisclosureControl(suppress_zero=True).percent(0, 100) == "<5"
     assert ctl.allows(5) and not ctl.allows(4) and not ctl.allows(float("nan"))
+
+
+def test_a_count_is_shown_or_hidden_by_the_rule_of_its_policy():
+    # the rule that hides small counts only: at k = 5 the counts from 1 to 4
+    rule = policies.rule("primary", 5)
+    assert rule.show(9) == 9 and rule.show(5) == 5 and rule.show(0) == 0
+    assert rule.show(4) is None and rule.show(1) is None and isinstance(rule.show(np.int64(7)), int)
+    # a hidden count is written with one marker that states no magnitude, and the rule states the bounds
+    assert release.MARKER == "[c]" and rule.hidden == (1, 4) and rule.rounding is None
+    # a zero is never hidden, under no rule and at no threshold
+    for name, k in (("primary", 5), ("primary", 11), ("round-independent", 5), ("round-independent", 11)):
+        assert policies.rule(name, k).show(0) == 0
+    # a count is an integer: a missing value, a fraction, a text and a truth value are refused
+    for value in (float("nan"), 2.5, 7.0, "7", None, True):
+        with pytest.raises(TypeError):
+            rule.show(value)
+    with pytest.raises(ValueError):
+        rule.show(-1)
 
 
 def test_mask_counts_policy():
@@ -410,6 +429,20 @@ def test_analytic_table_and_first_line_failure():
     assert aggregate.metastasis_sites(data["cancer_index"]) == ["dmets_liver", "dmets_bone"]
 
 
+def test_first_index_cancers_keeps_one_row_per_patient():
+    table = pd.DataFrame(
+        {
+            "record_id": ["P2", "P1", "P1", "P3", "P3", "P3"],
+            "ca_seq": [0, 2, 1, 3, 1, 2],
+            "value": ["a", "b", "c", "d", "e", "f"],
+        }
+    )
+    first = aggregate.first_index_cancers(table)
+    assert first["record_id"].tolist() == ["P2", "P1", "P3"] and first["ca_seq"].tolist() == [0, 1, 1]
+    assert first["value"].tolist() == ["a", "c", "e"] and first.index.tolist() == [0, 1, 2]
+    assert aggregate.first_index_cancers(first).equals(first) and len(table) == 6
+
+
 # ----------------------------------------------------------------------------- the CRC report
 def test_liver_metastasis_report_on_synthetic_crc(tmp_path):
     crc = synthetic.generate("CRC", n_patients=300, seed=7)
@@ -442,6 +475,101 @@ def test_liver_metastasis_report_on_synthetic_crc(tmp_path):
     )
 
 
+def _with_additional_index_cancers(data: CohortData, n: int, regimens: bool = False) -> CohortData:
+    """``data`` with a second index cancer for ``n`` patients who have exactly one.
+
+    The released files hold one cancer_index row per index cancer and populate the liver metastasis
+    flag for the patient's first BPC Project Cancer only, so the added rows carry no flag. With
+    ``regimens`` the patients' regimens are associated with the added cancer as well, as the regimen
+    files do for a regimen that belongs to two cancers.
+    """
+    cancers = data["cancer_index"]
+    extra = cancers[~cancers["record_id"].duplicated(keep=False)].head(n).copy()
+    assert len(extra) == n
+    extra["ca_seq"] = pd.to_numeric(extra["ca_seq"], errors="coerce") + 1
+    for col in ("dmets_liver", "dist_mets_liver", "dx_to_dmets_liver_days", "dx_to_dist_mets_liver_days"):
+        if col in extra.columns:
+            extra[col] = np.nan
+    tables = dict(data.tables)
+    tables["cancer_index"] = pd.concat([cancers, extra], ignore_index=True)
+    if regimens:
+        reg = data["regimen"]
+        again = reg[reg["record_id"].isin(extra["record_id"])].copy()
+        again["ca_seq"] = pd.to_numeric(again["ca_seq"], errors="coerce") + 1
+        tables["regimen"] = pd.concat([reg, again], ignore_index=True)
+    return dataclasses.replace(data, tables=tables)
+
+
+def test_liver_metastasis_report_counts_each_patient_once():
+    crc = synthetic.generate("CRC", n_patients=300, seed=7)
+    assert crc["cancer_index"]["record_id"].is_unique  # the generator gives one index cancer per patient
+    ctl = DisclosureControl(min_count=5)
+    base = aggregate.liver_metastasis_report(crc, control=ctl)
+    assert base.settings["unit"] == "patient" and base["patients_by_liver_mets"].n == 300
+    assert all(base[key].n <= 300 for key in base) and any("counted once" in note for note in base.notes)
+    assert not any("additional index cancer" in note for note in base.notes)
+    # a second index cancer changes no table, whether or not regimens are associated with it
+    for regimens in (False, True):
+        more = aggregate.liver_metastasis_report(
+            _with_additional_index_cancers(crc, 9, regimens=regimens), control=ctl
+        )
+        assert set(more) == set(base)
+        for key in base:
+            assert more[key].n == base[key].n, (regimens, key)
+            pd.testing.assert_frame_equal(more[key].frame, base[key].frame, obj=f"{key} ({regimens})")
+        # how many patients have more than one index cancer is no note: it is a declared count of patients
+        assert more.notes == base.notes
+        truth = aggregate.liver_metastasis_truth(_with_additional_index_cancers(crc, 9, regimens=regimens))
+        assert truth.unit == "patient" and truth.tables["patients_by_index_cancers"] == release.Table(
+            "all",
+            "index_cancers",
+            None,
+            {"all|index_cancers=More than one": 9, "all|index_cancers=One": 291, "all": 300},
+        )
+    # where every patient has one index cancer, that table has the one level
+    alone = aggregate.liver_metastasis_truth(crc).tables["patients_by_index_cancers"]
+    assert alone.counts == {"all|index_cancers=One": 300, "all": 300}
+
+
+def test_liver_metastasis_report_notes_carry_no_count():
+    crc = synthetic.generate("CRC", n_patients=300, seed=7)
+    ctl = DisclosureControl(min_count=5)
+
+    def unknown(n: int) -> CohortData:
+        cancers = crc["cancer_index"].copy()
+        cancers.loc[cancers.index[:n], "dmets_liver"] = np.nan
+        return dataclasses.replace(crc, tables={**crc.tables, "cancer_index": cancers})
+
+    # cohorts that differ in their data give the same notes, so no note carries a count
+    base = aggregate.liver_metastasis_report(crc, control=ctl)
+    for cancers in (2, 9):
+        other = aggregate.liver_metastasis_report(_with_additional_index_cancers(crc, cancers), control=ctl)
+        assert other.notes == base.notes
+        assert aggregate.liver_metastasis_report(unknown(cancers), control=ctl).notes == base.notes
+    assert not any("additional index cancer" in note or "patient(s)" in note for note in base.notes)
+    # what the notes used to print are declared counts of patients: a policy hides the small ones in their
+    # tables, and the audit judges the release
+    several, unclear = "all|index_cancers=More than one", "all|liver_status=Unknown"
+    nine = aggregate.liver_metastasis_truth(unknown(9))
+    assert nine.counts[unclear] == 9 and nine.counts["all"] == 300
+    assert policies.primary(nine, 5).tables["patients_by_liver_mets"].counts[unclear] == 9
+    pytest.importorskip("scipy.optimize", reason="the audit solves integer programs with SciPy")
+    for cohort, key, name in (
+        (_with_additional_index_cancers(crc, 2), several, "patients_by_index_cancers"),
+        (unknown(2), unclear, "patients_by_liver_mets"),
+    ):
+        truth = aggregate.liver_metastasis_truth(cohort)
+        assert truth.counts[key] == 2 and truth.counts["all"] == 300
+        hidden = policies.primary(truth, 5)
+        assert hidden.tables[name].counts[key] is None
+        # hidden alone, the two patients follow from the total and the other levels of their table
+        report = release.audit(hidden, cohort_size=300)
+        assert report.result[key].sensitive == {2} and report.passes is False
+        audited, report = policies.audited_suppression(truth, 5, cohort_size=300)
+        assert audited.tables[name].counts[key] is None
+        assert report.result[key].sensitive == {1, 2, 3, 4} and report.passes is True
+
+
 def test_report_accepts_precomputed_lines_and_other_cohorts():
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -470,6 +598,10 @@ def test_real_crc_report_is_aggregate_only():
             assert not (isinstance(value, str) and value.startswith("GENIE-")), (key, value)
     ef = report["early_failure_by_liver_mets"].frame
     assert ef.loc["Total", "started"] > 1000
+    # one unit throughout: every table counts patients, each once
+    n_patients = len(crc.patient_ids())
+    assert report.settings["unit"] == "patient" and report["patients_by_liver_mets"].n == n_patients
+    assert all(report[key].n <= n_patients for key in report)
 
 
 def test_example_notebook_runs_on_synthetic_data(tmp_path, monkeypatch):
