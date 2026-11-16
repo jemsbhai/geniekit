@@ -20,6 +20,11 @@ How a verdict is reached:
   that is taken on trust.
 * Anything else is unsettled. It is reported as such and is never read as a pass.
 
+The interval arithmetic can be switched off with ``solve(..., arithmetic=False)``. A value is then ruled
+out without the solver only when it lies outside the bounds stated for the count itself, and every other
+verdict of impossible is the solver's report. Solving a release both ways and comparing the findings is a
+check on the arithmetic and on the solver.
+
 The reader is a stated one. It knows no patient and nothing about how the counts to hide were chosen. A
 release that passes has met a criterion against this reader; it has not been shown to be safe against a
 reader who knows more.
@@ -262,13 +267,14 @@ class Result:
     """The outcome of :func:`solve`: one :class:`Finding` per judged count, and the verdict on the whole.
 
     ``consistent`` is True when an assignment of every count is known, False when none exists (the release
-    cannot be true) and None when that was not settled. ``solves`` counts the questions put to the solver,
-    ``rejected`` the answers that claimed an assignment which did not check out, ``seconds`` the time
-    taken.
+    cannot be true) and None when that was not settled. ``arithmetic`` says whether the interval arithmetic
+    was used. ``solves`` counts the questions put to the solver, ``rejected`` the answers that claimed an
+    assignment which did not check out, ``seconds`` the time taken.
     """
 
     k: int
     values: str
+    arithmetic: bool
     findings: Mapping[str, Finding]
     consistent: bool | None
     solves: int
@@ -435,14 +441,18 @@ class _Component:
 class _Work:
     """One run of :func:`solve`: the statements in index form, the questions asked and the answers kept."""
 
-    def __init__(self, reader: Reader, k: int, time_limit: float | None, solver: Solver) -> None:
-        self.k, self.time_limit, self.solver = k, time_limit, solver
+    def __init__(
+        self, reader: Reader, k: int, time_limit: float | None, solver: Solver, arithmetic: bool
+    ) -> None:
+        self.k, self.time_limit, self.solver, self.arithmetic = k, time_limit, solver, arithmetic
         self.keys = list(reader.keys)
         self.index = {key: i for i, key in enumerate(self.keys)}
         self.stated = [reader.bounds(key) for key in self.keys]
         self.target = [reader._target[key] for key in self.keys]
         self.sums = [(self.index[t], tuple(self.index[p] for p in parts)) for t, parts in reader._totals]
         self.subsets = [(self.index[part], self.index[whole]) for part, whole in reader._subsets]
+        # the bounds by which a value is ruled out without the solver: the stated ones to begin with,
+        # tightened in _build unless the arithmetic is off
         self.lower = [low for low, _ in self.stated]
         self.upper = [high for _, high in self.stated]
         self.fixed: dict[int, int] = {}
@@ -455,7 +465,13 @@ class _Work:
 
     # -- structure -----------------------------------------------------------------------------
     def _build(self) -> None:
-        if not _tighten(self.lower, self.upper, self.sums, self.subsets):
+        # Three kinds of statement never reach the solver and are checked here and in the two loops below:
+        # bounds stated for one count that exclude each other, and a sum or an inclusion among counts that
+        # are all stated exactly. With the arithmetic on, it finds the same contradictions.
+        if any(high is not None and low > high for low, high in self.stated):
+            self.contradiction = True
+            return
+        if self.arithmetic and not _tighten(self.lower, self.upper, self.sums, self.subsets):
             self.contradiction = True
             return
         # A count is taken as known only when it is stated exactly. A count that the bounds above pin down
@@ -487,7 +503,10 @@ class _Work:
             tied = [i for i in (total, *parts) if i in parent]
             constant = known(total, 0) - sum(known(part, 0) for part in parts)
             if not tied:
-                continue  # a sum of shown counts only: the bounds above have already checked it
+                if constant != 0:  # a sum among counts stated exactly that does not add up
+                    self.contradiction = True
+                    return
+                continue
             component = self.home[tied[0]][0]
             terms = tuple((component.position[part], 1) for part in parts if part in parent)
             if total in parent:
@@ -498,6 +517,9 @@ class _Work:
             tied = [i for i in (part, whole) if i in parent]
             room = known(whole, 0) - known(part, 0)
             if not tied:
+                if room < 0:  # a count stated exactly that is larger than its superset, also stated exactly
+                    self.contradiction = True
+                    return
                 continue
             component = self.home[tied[0]][0]
             terms = tuple(
@@ -597,7 +619,7 @@ class _Work:
             return _YES if low <= self.fixed[i] and (high is None or self.fixed[i] <= high) else _NO
         ceiling = self.upper[i]
         if (high is not None and high < self.lower[i]) or (ceiling is not None and low > ceiling):
-            return _NO  # outside the bounds that follow from the statements
+            return _NO  # outside the bounds that follow from the statements, or the stated ones alone
         component, place = self.home[i]
         if component.find(place, low, high is None) is not None:
             return _YES
@@ -609,10 +631,12 @@ class _Work:
             return range(0, self.k)
         ceiling = self.upper[i]
         if ceiling is None:
-            raise ValueError(
-                f"{self.keys[i]}: no upper bound follows from the statements, "
-                "so the set of possible values cannot be listed"
+            reason = (
+                "no upper bound follows from the statements"
+                if self.arithmetic
+                else "no upper bound is stated, and with arithmetic=False none is derived"
             )
+            raise ValueError(f"{self.keys[i]}: {reason}, so the set of possible values cannot be listed")
         return range(self.lower[i], ceiling + 1)
 
     def finding(
@@ -693,6 +717,7 @@ def solve(
     values: str = "sensitive",
     time_limit: float | None = 10.0,
     solver: Solver | None = None,
+    arithmetic: bool = True,
 ) -> Result:
     """Work out what the reader can tell about every judged count at threshold ``k``.
 
@@ -704,6 +729,13 @@ def solve(
     small systems. ``time_limit`` is in seconds per question put to the solver, or None for no limit.
     ``solver`` replaces :func:`highs`; it takes a :class:`Program` and the time limit and returns a status
     and the values found.
+
+    With ``arithmetic=False`` no bounds are derived by interval arithmetic. A value is then ruled out
+    without the solver only when it lies outside the bounds stated for the count itself, more questions go
+    to the solver, and the complete set of possible values can be listed only when an upper bound is stated
+    for every judged count. With every question settled the findings are the same either way, and a
+    difference points to an error in the arithmetic or in the solver. With questions left open the two can
+    differ, because the arithmetic settles values that the solver then leaves open.
     """
     k = _integer(k, "k")
     if k < 3:
@@ -712,12 +744,15 @@ def solve(
         raise ValueError(f"values must be one of {_MODES}, not {values!r}")
     if time_limit is not None and not time_limit > 0:
         raise ValueError("time_limit must be positive, or None for no limit")
+    if not isinstance(arithmetic, bool):
+        raise TypeError(f"arithmetic must be True or False, not {arithmetic!r}")
     started = time.perf_counter()
-    work = _Work(reader, k, time_limit, highs if solver is None else solver)
+    work = _Work(reader, k, time_limit, highs if solver is None else solver, arithmetic)
     findings = work.findings(values == "all")
     return Result(
         k=k,
         values=values,
+        arithmetic=arithmetic,
         findings=MappingProxyType(findings),
         consistent=work.consistent,
         solves=work.solves,
