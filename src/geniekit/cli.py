@@ -1,7 +1,7 @@
 """Command line interface: ``geniekit <command> [options]``.
 
 Commands: ``releases``, ``dictionary``, ``access``, ``download``, ``inspect``,
-``crosswalk``, ``harmonize``. ``lot`` and ``aggregate`` are added with their modules.
+``crosswalk``, ``harmonize``. ``lot``, ``aggregate`` and ``audit`` are added with their modules.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import pandas as pd
 
 from . import aggregate, dictionary, harmonize, io, lot, releases
 from ._version import __version__
+from .aggregate import release as audit_release
 
 
 def _print_frame(frame: pd.DataFrame, max_rows: int | None = None) -> None:
@@ -264,6 +265,22 @@ def cmd_aggregate(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_audit(args: argparse.Namespace) -> int:
+    if len(args.folders) > 2:
+        print("error: the audit takes one or two release folders", file=sys.stderr)
+        return 2
+    try:
+        report = audit_release.audit(*args.folders, k=args.k, cohort_size=args.cohort_size)
+    except audit_release.FormatError as exc:
+        print(f"malformed: {exc}", file=sys.stderr)
+        return 2
+    except (ValueError, TypeError, ImportError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(report.summary())
+    return report.exit_code
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="geniekit", description=__doc__.splitlines()[0])
     p.add_argument("--version", action="version", version=f"geniekit {__version__}")
@@ -377,6 +394,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pa2.add_argument("--genes", nargs="+", help="genes for the alteration table (default: the CRC list)")
     pa2.set_defaults(func=cmd_aggregate)
+
+    pau = sub.add_parser(
+        "audit", help="audit aggregate release folders: can a reader work out a small count?"
+    )
+    pau.add_argument(
+        "folders", nargs="+", metavar="folder", help="a release folder; two are audited together"
+    )
+    pau.add_argument("--k", type=int, help="threshold of the audit (default: the one the release declares)")
+    pau.add_argument("--cohort-size", type=int, help="the published number of patients in the cohort")
+    pau.set_defaults(func=cmd_audit)
     return p
 
 
