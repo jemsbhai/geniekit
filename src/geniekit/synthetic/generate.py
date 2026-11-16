@@ -1230,12 +1230,19 @@ class _Generator:
                     c = out[table].groupby("record_id").size()
                     pt[col] = pt["record_id"].map(c).fillna(0).astype(int).to_numpy()
         ordered = {n: out[n] for n in [*CLINICAL_TABLES, "mutations", "fusions", "sv", "cna"] if n in out}
+        truth: dict[str, pd.DataFrame] = {}
+        if "regimen" in out:
+            # the intent of each regimen, in the order of the regimen table; the release does not hold it
+            intent = out["regimen"][["record_id", "ca_seq", "regimen_number"]].copy()
+            intent["intent"] = [r["intent"] for p in self.patients for r in p.regimens]
+            truth["regimen_intent"] = intent.reset_index(drop=True)
         return CohortData(
             cohort=self.cohort,
             version=self.version,
             tables=ordered,
             sources={n: "geniekit.synthetic" for n in ordered},
             synthetic=True,
+            truth=truth,
         )
 
 
@@ -1261,6 +1268,12 @@ def generate(
     genomic:
         Whether to produce the mutations, copy-number and structural-variant
         tables.
+
+    When the regimen table is produced, ``truth["regimen_intent"]`` of the
+    returned cohort holds one row per regimen (``record_id``, ``ca_seq``,
+    ``regimen_number``, ``intent``): ``"adjuvant"``, or ``"line1"`` to
+    ``"line4"`` counted from advanced disease, as the simulation intended it.
+    No released table holds the intent.
     """
     c = normalize_cohort(cohort)
     if c not in COHORT_SPECS:

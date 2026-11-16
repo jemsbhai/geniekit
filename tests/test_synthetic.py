@@ -123,6 +123,10 @@ def test_regimen_coherence(cohorts):
         assert (rg["ttnt_any_ca_days"] <= rg["tt_os_g_days"] + 0.5).all()
         trial = rg["regimen_drugs"].str.contains("Investigational Drug")
         assert (rg.loc[trial, "drugs_ct_yn"] == "Yes").all()
+        # the intent of every regimen is kept beside the release, one row per regimen of the table
+        assert data.truth["regimen_intent"][["record_id", "ca_seq", "regimen_number"]].equals(
+            rg[["record_id", "ca_seq", "regimen_number"]].reset_index(drop=True)
+        ) and set(data.truth["regimen_intent"]["intent"]) <= {"adjuvant", "line1", "line2", "line3", "line4"}
 
 
 def test_longitudinal_tables_and_samples(cohorts):

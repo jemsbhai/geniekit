@@ -57,7 +57,10 @@ class CohortData:
     ``"regimen"``, ``"mutations"``, ...) to frames exactly as read from the
     release files; no harmonisation has been applied. ``sources`` records where
     each table came from (a path or a Synapse id). ``synthetic`` marks data
-    produced by :mod:`geniekit.synthetic`.
+    produced by :mod:`geniekit.synthetic`. ``truth`` is empty for a release; for
+    a synthetic cohort it holds what the simulation knows and the released
+    tables do not (``regimen_intent``: the intended line of each regimen). It is
+    never written by :meth:`to_dir` and is not carried through harmonization.
     """
 
     cohort: str
@@ -66,6 +69,7 @@ class CohortData:
     sources: dict[str, str] = field(default_factory=dict)
     synthetic: bool = False
     validation: dict[str, Any] = field(default_factory=dict)
+    truth: dict[str, pd.DataFrame] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.cohort = normalize_cohort(self.cohort)
