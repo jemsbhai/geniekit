@@ -33,11 +33,13 @@ dependencies = [
 [project.optional-dependencies]
 synapse = ["synapseclient>=4.4,<5"]
 survival = ["lifelines>=0.29,<1"]
+audit = ["scipy>=1.10,<2"]
 notebook = ["jupyter>=1.1,<2", "matplotlib>=3.9,<4"]
 dev = [
   "pytest>=8.3,<9",
   "pytest-cov>=6.0,<8",
   "ruff>=0.9,<1",
+  "scipy>=1.10,<2",
   "openpyxl>=3.1,<4",
   "pdfplumber>=0.11,<1",
   "build>=1.2,<2",
