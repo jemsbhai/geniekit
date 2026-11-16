@@ -19,18 +19,30 @@ the audit of :mod:`geniekit.aggregate.release` answers it.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from numbers import Integral
 
 from . import model, release
+from .audit import Solver
 from .model import Truth
-from .release import Release, Table
+from .release import Audit, Release, Table
 
-__all__ = ["BASES", "Rule", "from_pattern", "primary", "round_independent", "rule"]
+__all__ = [
+    "BASES",
+    "ZEROS",
+    "Rule",
+    "audited_suppression",
+    "from_pattern",
+    "primary",
+    "round_independent",
+    "rule",
+]
 
 # the base to whose multiples counts are rounded, for the thresholds at which it is fixed
 BASES = {5: 5, 11: 10}
+# what an audited policy does with a zero: it is always shown, or it can be hidden like any other count
+ZEROS = ("shown", "hideable")
 
 
 def _integer(value: object, name: str) -> int:
@@ -203,3 +215,76 @@ def from_pattern(
     )
     release.check(out)
     return out
+
+
+def audited_suppression(
+    truth: Truth,
+    k: int,
+    *,
+    cohort_size: int | None = None,
+    zeros: str = "shown",
+    standing: Sequence[Release] = (),
+    time_limit: float | None = 10.0,
+    solver: Solver | None = None,
+) -> tuple[Release, Audit]:
+    """Hide the counts from 1 to k-1, then further counts, round after round, until the audit passes.
+
+    Returns the release and its audit. In each round the release is audited, together with the releases in
+    ``standing``, which are held with it and are not changed. For every count that fails, one further count
+    is hidden: of the shown counts of this truth that are tied to the failing count through declared sums and
+    hidden counts, the one with the fewest patients, and of several the one whose key comes first. The
+    published ``cohort_size`` is never hidden. The policy ends when the audit passes, when it leaves a
+    question open, or when nothing is left to hide that is tied to a failing count; the audit that comes back
+    says which.
+
+    ``zeros`` chooses the rule that the reader is told. With ``"shown"`` a zero is never hidden and a hidden
+    count is at least 1. A small total with two or more parts that are not zero can then not pass, because it
+    is known to be at least 2, and the release that comes back fails on it. With ``"hideable"`` a zero is
+    chosen like any other count and a hidden count is zero or more.
+
+    Which counts are hidden beyond the small ones depends on the true values. A reader who knows this rule of
+    choice can learn more than the reader of the audit, which does not use it.
+    """
+    if not isinstance(zeros, str) or zeros not in ZEROS:
+        raise ValueError(f"zeros must be one of {ZEROS}, not {zeros!r}")
+    lower = 1 if zeros == "shown" else 0
+    small = rule("primary", k)
+    model.check(truth)
+    counts = truth.counts
+    cohort = next(name for name, population in truth.populations.items() if population.subset_of is None)
+    pattern = {key for key, value in counts.items() if small.show(value) is None}
+    while True:
+        shown = from_pattern(truth, pattern, policy="audited-suppression", k=small.k, hidden=(lower, None))
+        held = release.reader(*standing, shown, cohort_size=cohort_size)
+        report = release.audit(
+            *standing, shown, k=small.k, cohort_size=cohort_size, time_limit=time_limit, solver=solver
+        )
+        if report.passes is not False:
+            return shown, report
+        links: dict[str, set[str]] = {key: set() for key in held.keys}
+        for total, parts in held._totals:
+            for key in (total, *parts):
+                links[key].update(other for other in (total, *parts) if other != key)
+        loose = {key for key in held.keys if held.bounds(key)[0] != held.bounds(key)[1]}
+        open_to_hiding = {
+            key
+            for key, value in counts.items()
+            if key not in pattern and value >= lower and not (key == cohort and cohort_size is not None)
+        }
+        more: set[str] = set()
+        for failing in report.result.failing:
+            seen, frontier, boundary = {failing}, [failing], set()
+            while frontier:
+                for other in links[frontier.pop()]:
+                    if other in seen:
+                        continue
+                    seen.add(other)
+                    if other in loose:
+                        frontier.append(other)
+                    elif other in open_to_hiding:
+                        boundary.add(other)
+            if boundary:
+                more.add(min(boundary, key=lambda key: (counts[key], key)))
+        if not more:
+            return shown, report
+        pattern |= more
