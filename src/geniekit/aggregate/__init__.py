@@ -32,7 +32,13 @@ from .cohort import (
     first_line_failure,
     metastasis_sites,
 )
-from .crc import CRC_COMBINED, CRC_GENES, CRC_VARIANTS, liver_metastasis_report
+from .crc import (
+    CRC_COMBINED,
+    CRC_GENES,
+    CRC_VARIANTS,
+    liver_metastasis_report,
+    liver_metastasis_truth,
+)
 from .disclosure import DisclosureControl, SafeTable, SuppressionRecord
 from .genomics import NONSYNONYMOUS, gene_flags, msi_mmr_status, sample_patients
 from .stats import KaplanMeier, chi_square, fisher_exact, kaplan_meier, risk_difference, wilson_interval
@@ -69,6 +75,7 @@ __all__ = [
     "kaplan_meier",
     "km_table",
     "liver_metastasis_report",
+    "liver_metastasis_truth",
     "metastasis_sites",
     "msi_mmr_status",
     "numeric_summary",

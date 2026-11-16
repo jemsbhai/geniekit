@@ -21,12 +21,16 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 
+import pandas as pd
+
 from geniekit.io.cohort import CohortData
 from geniekit.lot import LineRules, LinesOfTherapy, derive
 from geniekit.lot.index import IndexSpec
 
-from .cohort import analytic_table
+from . import model
+from .cohort import analytic_table, first_index_cancers
 from .disclosure import DisclosureControl
+from .release import Table
 from .summaries import (
     AggregateReport,
     early_failure_table,
@@ -36,7 +40,13 @@ from .summaries import (
     numeric_summary,
 )
 
-__all__ = ["CRC_COMBINED", "CRC_GENES", "CRC_VARIANTS", "liver_metastasis_report"]
+__all__ = [
+    "CRC_COMBINED",
+    "CRC_GENES",
+    "CRC_VARIANTS",
+    "liver_metastasis_report",
+    "liver_metastasis_truth",
+]
 
 CRC_GENES: tuple[str, ...] = ("APC", "TP53", "KRAS", "NRAS", "BRAF", "SMAD4")
 CRC_VARIANTS: dict[str, str] = {"BRAF_V600E": "BRAF p.V600E"}
@@ -46,6 +56,45 @@ LIVER_LABELS = {True: "Liver metastasis", False: "No liver metastasis"}
 
 def _lines_bucket(n: int) -> str:
     return "3 or more" if n >= 3 else str(n)
+
+
+def _patients(table: pd.DataFrame) -> pd.DataFrame:
+    """One row per patient from a table with one row per index cancer.
+
+    A patient with more than one index cancer is represented by the first one (lowest sequence number).
+    ``index_cancers`` says whether the patient has one index cancer or more than one, and ``liver_status``
+    is the liver metastasis flag in words, with Unknown for a patient without the flag.
+    """
+    cancers = table.groupby("record_id", sort=False)["record_id"].transform("size")
+    table = table.assign(index_cancers=["One" if n == 1 else "More than one" for n in cancers])
+    table = first_index_cancers(table)
+    table["liver_status"] = table["liver_mets"].map(LIVER_LABELS).astype(object)
+    table["liver_status"] = table["liver_status"].where(table["liver_mets"].notna(), "Unknown")
+    return table
+
+
+def liver_metastasis_truth(
+    data: CohortData,
+    index: IndexSpec = "advanced",
+    rules: LineRules | str | None = None,
+    lines: LinesOfTherapy | None = None,
+) -> model.Truth:
+    """The true tables of the report that classify all patients, for a release policy to protect.
+
+    Every count is a count of patients. The tables are the patients by number of index cancers (one, or more
+    than one), by liver metastasis status (with the patients whose status is unknown as a level of their own)
+    and by the timing of liver metastasis relative to the index event. These are the counts that the notes
+    of the report do not print. The result is patient-derived and unprotected: it is held in memory, and a
+    policy of :mod:`geniekit.aggregate.policies` turns it into a release.
+    """
+    lines = lines if lines is not None else derive(data, index=index, rules=rules)
+    table = _patients(analytic_table(data, lines=lines))
+    layouts = {
+        "patients_by_index_cancers": Table("all", "index_cancers"),
+        "patients_by_liver_mets": Table("all", "liver_status"),
+        "liver_mets_timing": Table("all", "liver_mets_timing"),
+    }
+    return model.tabulate(table, layouts, cohort=data.label)
 
 
 def liver_metastasis_report(
@@ -70,19 +119,23 @@ def liver_metastasis_report(
     combined = dict(CRC_COMBINED if combined is None else combined)
     lines = lines if lines is not None else derive(data, index=index, rules=rules)
     genomic = "mutations" in data and "cpt" in data
-    table = analytic_table(
-        data,
-        lines=lines,
-        genes=genes if genomic else (),
-        variants=variants if genomic else None,
-        combined=combined if genomic else None,
-        msi="pathology" in data,
+    # one row per patient: every table below counts patients, each once
+    table = _patients(
+        analytic_table(
+            data,
+            lines=lines,
+            genes=genes if genomic else (),
+            variants=variants if genomic else None,
+            combined=combined if genomic else None,
+            msi="pathology" in data,
+        )
     )
     months = list(months)
     report = AggregateReport(
         name=f"{data.label} liver metastasis report",
         settings={
             "cohort": data.label,
+            "unit": "patient",
             "index_event": lines.index_event,
             "rules": lines.rules.describe(),
             "disclosure": ctl.describe(),
@@ -98,18 +151,13 @@ def liver_metastasis_report(
             "Liver metastasis: the released flag (metastasis to the liver at diagnosis for stage IV cancers, "
             "or post-diagnosis), populated for the patient's first BPC Project Cancer.",
             f"Index event: {lines.index_event}; lines of therapy by geniekit.lot with the rules in settings.",
+            "Unit: every count is a count of patients. A patient with more than one index cancer is counted "
+            "once, by the first one (lowest sequence number).",
+            "Patients with an unknown liver metastasis status are counted in patients_by_liver_mets only.",
         ],
     )
     # labels for stratification: patients with an unknown liver status appear in the first table only
-    table["liver_status"] = table["liver_mets"].map(LIVER_LABELS).astype(object)
-    table["liver_status"] = table["liver_status"].where(table["liver_mets"].notna(), "Unknown")
     table["liver"] = table["liver_status"].where(table["liver_mets"].notna(), None)
-    n_unknown = int(table["liver_mets"].isna().sum())
-    if n_unknown:
-        report.notes.append(
-            f"{n_unknown} patient(s) with an unknown liver metastasis status are counted in "
-            "patients_by_liver_mets only."
-        )
     adv = table[table["index_days"].notna()].copy()
     adv["lines_group"] = adv["n_lines"].map(_lines_bucket)
 
