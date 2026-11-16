@@ -1098,3 +1098,173 @@ def test_a_result_reports_its_settings_and_effort():
     audit.solve(line(60, 68, *AT_LEAST_ONE).reader(), 5, time_limit=2.5, solver=recording)
     audit.solve(line(60, 68, *AT_LEAST_ONE).reader(), 5, time_limit=None, solver=recording)
     assert set(limits) == {2.5, None}
+
+
+# ----------------------------------------------------------------------------- the arithmetic switched off
+def unasked(program, time_limit):
+    """A solver for cases in which no question may reach it."""
+    raise AssertionError("no question should reach the solver")
+
+
+def stated_from_above(spec: Spec) -> bool:
+    """Whether an upper bound is stated for every judged count of a system."""
+    return all(spec.bounds[key][1] is not None for key, target in spec.targets.items() if target)
+
+
+def test_a_result_reports_whether_the_arithmetic_was_used():
+    spec = line(60, 68, *AT_LEAST_ONE)
+    assert run(spec, 5, arithmetic=False).arithmetic is False
+    assert run(spec, 5, arithmetic=True).arithmetic is True and run(spec, 5).arithmetic is True
+    for value in (0, 1, None, "off"):
+        with pytest.raises(TypeError, match="True or False"):
+            audit.solve(spec.reader(), 5, arithmetic=value)
+
+
+@pytest.mark.parametrize(("draw", "seed"), DRAWN, ids=[f"{draw.__name__}-{seed}" for draw, seed in DRAWN])
+def test_the_findings_are_the_same_without_the_arithmetic(draw, seed):
+    spec, k, _ = draw(random.Random(seed))
+    with_it, without = run(spec, k), run(spec, k, arithmetic=False)
+    assert without.unsettled == 0 and without.rejected == 0
+    assert without.consistent is with_it.consistent and without.passes is with_it.passes
+    assert dict(without.findings) == dict(with_it.findings)
+    assert without.solves >= with_it.solves  # the arithmetic only ever spares the solver a question
+    if stated_from_above(spec):  # then the complete sets can be listed both ways
+        complete = run(spec, k, values="all", arithmetic=False)
+        assert dict(complete.findings) == dict(run(spec, k, values="all").findings)
+
+
+def test_the_drawn_systems_put_the_switch_to_work():
+    """The comparison above says little unless the arithmetic settles questions in the drawn systems."""
+    seen = {"more questions": 0, "complete sets": 0}
+    for draw, seed in DRAWN:
+        spec, k, _ = draw(random.Random(seed))
+        with_it = audit.solve(spec.reader(), k)
+        without = audit.solve(spec.reader(), k, arithmetic=False)
+        seen["more questions"] += without.solves > with_it.solves
+        seen["complete sets"] += stated_from_above(spec)
+    assert all(count >= 3 for count in seen.values()), seen
+
+
+def test_without_the_arithmetic_the_solver_is_asked_what_the_arithmetic_rules_out():
+    # row totals 22 and 18, column totals 20 and 20, every cell at least 1: x00 lies from 3 to 19
+    spec = two_by_two((22, 18), (20, 20), *AT_LEAST_ONE)
+
+    def asked_whether_x00_is_one(**options) -> tuple[audit.Result, int]:
+        asked = []
+
+        def recording(program, time_limit):
+            place = program.keys.index("x00")
+            asked.append(program.lower[place] == program.upper[place] == 1)
+            return audit.highs(program, time_limit)
+
+        return run(spec, 5, solver=recording, **options), sum(asked)
+
+    without, times = asked_whether_x00_is_one(arithmetic=False)
+    assert times == 1 and without["x00"].sensitive == {3, 4}
+    with_it, times = asked_whether_x00_is_one()
+    assert times == 0  # 1 lies below the bound that follows from the margins, so there is nothing to ask
+    assert dict(without.findings) == dict(with_it.findings) and without.solves > with_it.solves
+
+
+def test_without_the_arithmetic_statements_the_solver_never_sees_are_checked_directly():
+    def shown(**counts: int) -> Spec:
+        spec = Spec()
+        for key, value in counts.items():
+            spec.shown(key, value)
+        return spec
+
+    broken_sum = shown(a=30, b=5, t=33)
+    broken_sum.total("t", ["a", "b"])
+    broken_inclusion = shown(part=7, whole=6)
+    broken_inclusion.subset("part", "whole")
+    shown_twice = shown(a=17)
+    shown_twice.shown("a", 18)
+    excluded = Spec()  # at least 6 and at most 5, and neither statement is exact
+    excluded.count("a", 6)
+    excluded.count("a", 0, 5)
+    beside_a_hidden_pair = line(60, 68, *AT_LEAST_ONE)  # on its own this line passes
+    for key, value in (("a", 30), ("b", 5), ("u", 33)):
+        beside_a_hidden_pair.shown(key, value)
+    beside_a_hidden_pair.total("u", ["a", "b"])
+    for spec in (broken_sum, broken_inclusion, shown_twice, excluded, beside_a_hidden_pair):
+        result = run(spec, 5, arithmetic=False, solver=unasked)
+        assert result.consistent is False and result.passes is False and result.solves == 0
+        assert all(finding.passes is False for finding in result.findings.values())
+        assert dict(result.findings) == dict(run(spec, 5).findings)
+    # shown counts that agree with each other need no solver either, and pass
+    sound = shown(a=30, b=5, t=35)
+    sound.total("t", ["a", "b"])
+    sound.subset("b", "a")
+    result = run(sound, 5, arithmetic=False, solver=unasked)
+    assert result.consistent is True and result.passes is True and result.solves == 0
+
+
+def test_without_the_arithmetic_the_solver_finds_a_release_that_cannot_be_true():
+    spec = twenty()  # two counts that are said to be small cannot sum to 20
+    spec.hidden("small", *small_only(5))
+    spec.hidden("partner", *small_only(5))
+    spec.total("t", ["small", "partner", "c", "d"])
+    with_it, without = run(spec, 5), run(spec, 5, arithmetic=False)
+    assert with_it.consistent is False and with_it.solves == 0  # the bounds that follow exclude each other
+    assert without.consistent is False and without.passes is False and without.solves == 1
+    assert dict(without.findings) == dict(with_it.findings)
+    assert run(spec, 5, values="all", arithmetic=False)["small"].feasible == frozenset()
+
+
+@pytest.mark.parametrize("status", [audit.LIMIT, "other: the solver gave up"])
+def test_without_the_arithmetic_an_open_question_is_still_never_read_as_a_pass(status):
+    def stuck(program, time_limit):
+        return status, None
+
+    spec = line(60, 68, *AT_LEAST_ONE)
+    with_it, without = run(spec, 5, solver=stuck), run(spec, 5, solver=stuck, arithmetic=False)
+    y = without["y"]
+    assert y.sensitive == frozenset() and y.unsettled == {1, 2, 3, 4} and y.zero is False and y.above is None
+    assert y.passes is None and without.passes is None and without.consistent is None
+    assert without.unsettled == 12 and without.rejected == 0 and without.solves > 0
+    assert dict(without.findings) == dict(with_it.findings)  # every bound that matters here is a stated one
+    # what the arithmetic settles stays open without it: the margins rule out 1 and 2 for x00
+    table = two_by_two((22, 18), (20, 20), *AT_LEAST_ONE)
+    assert run(table, 5, solver=stuck)["x00"].unsettled == {3, 4}
+    left_open = run(table, 5, solver=stuck, arithmetic=False)
+    assert left_open["x00"].unsettled == {1, 2, 3, 4} and left_open.passes is None
+
+
+@pytest.mark.parametrize("answer", [[0, 0], [0.5, 0.5], [1, 1], [8, 0], [4], None], ids=str)
+def test_without_the_arithmetic_an_answer_that_breaks_a_statement_is_rejected(answer):
+    def wrong(program, time_limit):
+        return audit.FEASIBLE, answer
+
+    result = run(line(60, 68, *AT_LEAST_ONE), 5, solver=wrong, arithmetic=False)
+    assert result.rejected == result.solves > 0 and result.consistent is None and result.passes is None
+    assert result["y"].sensitive == frozenset() and result["y"].unsettled == {1, 2, 3, 4}
+
+
+def test_without_the_arithmetic_an_answer_counts_only_for_what_it_shows():
+    def fours(program, time_limit):
+        return audit.FEASIBLE, [4.0000001, 3.9999999]
+
+    result = run(line(60, 68, *AT_LEAST_ONE), 5, solver=fours, arithmetic=False)
+    assert result.consistent is True and result["y"].sensitive == {4} and result["y"].unsettled == {1, 2, 3}
+    assert result["y"].passes is None and result.passes is None and 0 < result.rejected < result.solves
+
+    def no(program, time_limit):
+        return audit.INFEASIBLE, None
+
+    refuted = run(line(60, 68, *AT_LEAST_ONE), 5, solver=no, arithmetic=False)
+    assert refuted.consistent is False and refuted.passes is False and refuted.rejected == 0
+
+
+def test_without_the_arithmetic_the_complete_set_needs_stated_upper_bounds():
+    stated = line(60, 68, *small_only(11))  # each hidden cell is stated to lie from 1 to 10
+    without, with_it = run(stated, 11, values="all", arithmetic=False), run(stated, 11, values="all")
+    assert without["y"].feasible == set(range(1, 8)) == with_it["y"].feasible
+    assert dict(without.findings) == dict(with_it.findings) and without.solves > with_it.solves
+    # a cell that is only said to be at least 1 gets its upper bound of 7 from the sum, by the arithmetic
+    derived = line(60, 68, *AT_LEAST_ONE)
+    assert run(derived, 5, values="all")["y"].feasible == set(range(1, 8))
+    with pytest.raises(ValueError, match="arithmetic"):
+        audit.solve(derived.reader(), 5, values="all", arithmetic=False)
+    # the verdicts need no upper bound
+    brief = run(derived, 5, arithmetic=False)
+    assert brief["y"].sensitive == {1, 2, 3, 4} and brief["y"].above is True and brief.passes is True
