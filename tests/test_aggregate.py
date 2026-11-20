@@ -529,6 +529,10 @@ def test_liver_metastasis_report_counts_each_patient_once():
     # where every patient has one index cancer, that table has the one level
     alone = aggregate.liver_metastasis_truth(crc).tables["patients_by_index_cancers"]
     assert alone.counts == {"all|index_cancers=One": 300, "all": 300}
+    # the whole truth states early failure in disjoint classes, of which the counts of the report are sums
+    whole = aggregate.liver_metastasis_truth(crc, whole=True)
+    early = base["early_failure_by_liver_mets"].frame
+    assert whole.counts["started|failure_course=Failed by 6 months"] == early.loc["Total", "6 mo failed"]
 
 
 def test_liver_metastasis_report_notes_carry_no_count():
