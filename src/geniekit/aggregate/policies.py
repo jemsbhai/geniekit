@@ -14,8 +14,9 @@ how. Three policies need no search. Each applies one rule to every count taken a
 :func:`round_summed` apply it to a truth, and :func:`from_pattern` builds a release from a set of counts to
 hide that was chosen elsewhere, for example by another tool. A zero is never hidden by a rule.
 
-:func:`audited_suppression` searches. It starts from ``primary`` and hides further counts, round after
-round, until the audit of the release passes or nothing is left that could help.
+Two policies search. :func:`audited_suppression` starts from ``primary`` and :func:`audited_rounding` from
+``round-summed``. Each hides further counts, round after round, until the audit of the release passes or
+nothing is left that could help.
 
 Every release made here is true for its truth: the true value of each count lies within what the reader of
 the release is told about that count. Whether a release protects its small counts is another question, and
@@ -24,12 +25,12 @@ the audit of :mod:`geniekit.aggregate.release` answers it.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Integral
 
 from . import model, release
-from .audit import Solver
+from .audit import Reader, Solver
 from .model import Truth
 from .release import Audit, Release, Table
 
@@ -38,6 +39,7 @@ __all__ = [
     "ROUNDING",
     "ZEROS",
     "Rule",
+    "audited_rounding",
     "audited_suppression",
     "from_pattern",
     "primary",
@@ -328,6 +330,111 @@ def audited_suppression(
                         boundary.add(other)
             if boundary:
                 more.add(min(boundary, key=lambda key: (counts[key], key)))
+        if not more:
+            return shown, report
+        pattern |= more
+
+
+def _tied(
+    failing: Iterable[str],
+    held: Reader,
+    counts: Mapping[str, int],
+    open_to_hiding: set[str],
+    printed: set[str],
+) -> set[str]:
+    """For each failing count, the count to hide next: the one tied to it that has the fewest patients.
+
+    A count is tied to a failing count when a chain of declared sums leads from the one to the other through
+    counts that are not shown, which are the hidden counts and the counts that no table states. The chain
+    ends at a shown count, and that count is a candidate when it is open to hiding. Of the candidates the
+    one with the fewest patients is taken, and of several the one whose key comes first.
+    """
+    links: dict[str, set[str]] = {key: set() for key in held.keys}
+    for total, parts in held._totals:
+        for key in (total, *parts):
+            links[key].update(other for other in (total, *parts) if other != key)
+    passable = {key for key in held.keys if held.bounds(key)[0] != held.bounds(key)[1]} - printed
+    more: set[str] = set()
+    for start in failing:
+        seen, frontier, boundary = {start}, [start], set()
+        while frontier:
+            for other in links[frontier.pop()]:
+                if other in seen:
+                    continue
+                seen.add(other)
+                if other in open_to_hiding:
+                    boundary.add(other)
+                elif other in passable:
+                    frontier.append(other)
+        if boundary:
+            more.add(min(boundary, key=lambda key: (counts[key], key)))
+    return more
+
+
+def audited_rounding(
+    truth: Truth,
+    k: int,
+    *,
+    base: int | None = None,
+    cohort_size: int | None = None,
+    zeros: str = "shown",
+    standing: Sequence[Release] = (),
+    time_limit: float | None = 10.0,
+    solver: Solver | None = None,
+) -> tuple[Release, Audit]:
+    """Round with summed margins, then redact further cells, round after round, until the audit passes.
+
+    Returns the release and its audit. The start is what :func:`round_summed` prints: the cells from 1 to
+    the limit are redacted, every other cell is rounded, and each margin is the sum of the cells shown under
+    it. In each round the release is audited, together with the releases in ``standing``, which are held
+    with it and are not changed. For every count that fails, one further cell is redacted: of the shown
+    cells of this truth that are tied to the failing count through declared sums and counts that are not
+    shown, the one with the fewest patients, and of several the one whose key comes first. The policy ends
+    when the audit passes, when it leaves a question open, or when nothing is left to redact that is tied to
+    a failing count; the audit that comes back says which.
+
+    ``zeros`` chooses the rule that the reader is told, as in :func:`audited_suppression`. With ``"shown"``
+    a zero is never redacted and a redacted count is at least 1. A small total with two or more parts that
+    are not zero can then not pass, because it is known to be at least 2. With ``"hideable"`` a zero is
+    chosen like any other count and a redacted count is zero or more. In both cases a shown count is read
+    as under rounding, and a shown zero is a zero.
+
+    Which cells are redacted beyond those up to the limit depends on the true values. A reader who knows
+    this rule of choice can learn more than the reader of the audit, which does not use it.
+    """
+    if not isinstance(zeros, str) or zeros not in ZEROS:
+        raise ValueError(f"zeros must be one of {ZEROS}, not {zeros!r}")
+    lower = 1 if zeros == "shown" else 0
+    start = rule("round-summed", k, base)
+    model.check(truth)
+    counts = truth.counts
+    cells = _cells(truth)
+    pattern = {key for key, value in counts.items() if start.show(value) is None}
+    while True:
+        shown = from_pattern(
+            truth,
+            pattern,
+            policy="audited-rounding",
+            k=start.k,
+            hidden=(lower, None),
+            rounding=start.rounding,
+            margins=start.margins,
+        )
+        held = release.reader(*standing, shown, cohort_size=cohort_size)
+        report = release.audit(
+            *standing, shown, k=start.k, cohort_size=cohort_size, time_limit=time_limit, solver=solver
+        )
+        if report.passes is not False:
+            return shown, report
+        printed = {
+            key
+            for made in (*standing, shown)
+            for table in made.tables.values()
+            for key in release._stated(made, release._grid(made.populations, table))
+            if table.counts[key] is not None
+        }
+        open_to_hiding = {key for key in cells if key not in pattern and counts[key] >= lower}
+        more = _tied(report.result.failing, held, counts, open_to_hiding, printed)
         if not more:
             return shown, report
         pattern |= more

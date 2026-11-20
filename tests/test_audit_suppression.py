@@ -104,6 +104,8 @@ def test_a_small_total_with_two_parts_cannot_pass_while_zeros_are_shown():
         truth, small, policy="audited-suppression", k=5, hidden=(0, None)
     )
     assert report.passes is True and true_for(hideable, truth, 12)
+    # audited rounding meets the same limit: with zeros shown the twelve patients do not pass
+    assert policies.audited_rounding(truth, 5, cohort_size=12, zeros="shown")[1].passes is False
 
 
 def test_the_search_goes_on_beyond_the_line_of_the_count():
