@@ -1,16 +1,21 @@
 """Release policies: from the true tables of a cohort to a release.
 
 A policy decides, for every count of a :class:`geniekit.aggregate.model.Truth`, whether it is shown, and
-how. The policies here need no search. Each applies one rule to every count taken alone:
+how. Three policies need no search. Each applies one rule to every count taken alone:
 
 * ``primary`` hides the counts from 1 to k-1 and shows every other count as it is.
 * ``round-independent`` hides the counts from 1 to a limit and rounds every other count, margins included,
   to the nearest multiple of a base, halves up. The limit is the largest count whose rounded value could
   stand for a count from 1 to k-1.
+* ``round-summed`` hides and rounds the cells in the same way and prints each margin as the sum of the
+  rounded cells that are shown under it, so that every table adds up.
 
-:func:`rule` gives the rule of a policy for one count, :func:`primary` and :func:`round_independent` apply
-it to a truth, and :func:`from_pattern` builds a release from a set of counts to hide that was chosen
-elsewhere, for example by another tool. A zero is never hidden by a rule.
+:func:`rule` gives the rule of a policy for one count, :func:`primary`, :func:`round_independent` and
+:func:`round_summed` apply it to a truth, and :func:`from_pattern` builds a release from a set of counts to
+hide that was chosen elsewhere, for example by another tool. A zero is never hidden by a rule.
+
+:func:`audited_suppression` searches. It starts from ``primary`` and hides further counts, round after
+round, until the audit of the release passes or nothing is left that could help.
 
 Every release made here is true for its truth: the true value of each count lies within what the reader of
 the release is told about that count. Whether a release protects its small counts is another question, and
@@ -19,7 +24,7 @@ the audit of :mod:`geniekit.aggregate.release` answers it.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from numbers import Integral
 
@@ -30,17 +35,21 @@ from .release import Audit, Release, Table
 
 __all__ = [
     "BASES",
+    "ROUNDING",
     "ZEROS",
     "Rule",
     "audited_suppression",
     "from_pattern",
     "primary",
     "round_independent",
+    "round_summed",
     "rule",
 ]
 
 # the base to whose multiples counts are rounded, for the thresholds at which it is fixed
 BASES = {5: 5, 11: 10}
+# the policies that hide and round by one rule for a count taken alone; the second sums its margins
+ROUNDING = ("round-independent", "round-summed")
 # what an audited policy does with a zero: it is always shown, or it can be hidden like any other count
 ZEROS = ("shown", "hideable")
 
@@ -62,12 +71,15 @@ class Rule:
 
     ``hidden`` holds the bounds of a hidden count, and a count within them is hidden. ``rounding`` is None
     when a shown count is exact, and otherwise the base and the limit, as a release declares them.
+    ``margins`` is None when a margin is a count like any other, and ``"summed"`` when the policy prints
+    each margin as the sum of the cells that are shown under it.
     """
 
     policy: str
     k: int
     hidden: tuple[int, int | None]
     rounding: tuple[int, int] | None = None
+    margins: str | None = None
 
     def show(self, count: int) -> int | None:
         """The number that is printed for a count, or None when the count is hidden."""
@@ -83,8 +95,8 @@ class Rule:
 def rule(name: str, k: int, base: int | None = None) -> Rule:
     """The rule that the policy ``name`` applies to one count at threshold ``k``.
 
-    ``base`` is for ``round-independent`` only. Left out, it is 5 at k = 5 and 10 at k = 11, and at any other
-    threshold it has to be given.
+    ``base`` is for ``round-independent`` and ``round-summed`` only. Left out, it is 5 at k = 5 and 10 at
+    k = 11, and at any other threshold it has to be given.
     """
     k = _integer(k, "k")
     if k < 3:
@@ -93,7 +105,7 @@ def rule(name: str, k: int, base: int | None = None) -> Rule:
         if base is not None:
             raise ValueError("primary rounds nothing, so it takes no base")
         return Rule("primary", k, (1, k - 1))
-    if name == "round-independent":
+    if name in ROUNDING:
         if base is None:
             if k not in BASES:
                 raise ValueError(f"no base is fixed for k = {k}, so one has to be given")
@@ -102,21 +114,42 @@ def rule(name: str, k: int, base: int | None = None) -> Rule:
         if base < 2:
             raise ValueError("the base must be at least 2")
         limit = _rounded(k - 1, base) + (base - 1) // 2
-        return Rule("round-independent", k, (1, limit), (base, limit))
+        return Rule(name, k, (1, limit), (base, limit), release.SUMMED if name == "round-summed" else None)
     raise ValueError(f"no rule for one count goes by the name {name!r}")
+
+
+def _cells(truth: Truth) -> set[str]:
+    """The keys of the counts that are a cell in at least one table of a truth."""
+    return {
+        key
+        for table in truth.tables.values()
+        for key in release._cells(release._grid(truth.populations, table))
+    }
+
+
+def _tables(truth: Truth, printed: Callable[[str, int], int | None], margins: str | None) -> dict[str, Table]:
+    """The tables of a release: what ``printed`` gives for the key and the true value of each count.
+
+    With summed margins ``printed`` is asked about the cells alone. Each margin is then the sum of the cells
+    that are shown under it, and it is hidden when none of them is shown.
+    """
+    tables: dict[str, Table] = {}
+    for name, table in truth.tables.items():
+        counts: dict[str, int | None]
+        if margins is None:
+            counts = {key: printed(key, value) for key, value in table.counts.items()}
+        else:
+            grid = release._grid(truth.populations, table)
+            counts = {key: printed(key, table.counts[key]) for key in release._cells(grid)}
+            for margin, cells in release._under(grid):
+                shown = [value for value in (counts[cell] for cell in cells) if value is not None]
+                counts[margin] = sum(shown) if shown else None
+        tables[name] = Table(table.population, table.rows, table.columns, counts)
+    return tables
 
 
 def _apply(truth: Truth, by: Rule) -> Release:
     model.check(truth)
-    tables = {
-        name: Table(
-            table.population,
-            table.rows,
-            table.columns,
-            {key: by.show(value) for key, value in table.counts.items()},
-        )
-        for name, table in truth.tables.items()
-    }
     out = Release(
         cohort=truth.cohort,
         unit=truth.unit,
@@ -124,8 +157,9 @@ def _apply(truth: Truth, by: Rule) -> Release:
         k=by.k,
         hidden=by.hidden,
         populations=truth.populations,
-        tables=tables,
+        tables=_tables(truth, lambda key, value: by.show(value), by.margins),
         rounding=by.rounding,
+        margins=by.margins,
     )
     release.check(out)
     return out
@@ -141,6 +175,17 @@ def round_independent(truth: Truth, k: int, base: int | None = None) -> Release:
     return _apply(truth, rule("round-independent", k, base))
 
 
+def round_summed(truth: Truth, k: int, base: int | None = None) -> Release:
+    """Hide and round every cell as :func:`round_independent` does, and print each margin as a sum.
+
+    A margin is the sum of the rounded cells that are shown under it, so every table adds up, and it is
+    hidden when no cell under it is shown. The release declares its margins as summed. A summed margin tells
+    the reader nothing that the cells of its table do not: a count that is a margin in one table is held by
+    the table in which it is a cell.
+    """
+    return _apply(truth, rule("round-summed", k, base))
+
+
 def from_pattern(
     truth: Truth,
     hide: Iterable[str],
@@ -149,11 +194,14 @@ def from_pattern(
     k: int,
     hidden: tuple[int, int | None],
     rounding: tuple[int, int] | None = None,
+    margins: str | None = None,
 ) -> Release:
     """A release that hides the counts with the keys in ``hide`` and shows every other count.
 
-    ``policy``, ``k``, ``hidden`` and ``rounding`` are what the release declares. A shown count is exact, or
-    rounded when ``rounding`` gives a base and a limit. A count is hidden in every table that holds it.
+    ``policy``, ``k``, ``hidden``, ``rounding`` and ``margins`` are what the release declares. A shown count
+    is exact, or rounded when ``rounding`` gives a base and a limit. A count is hidden in every table that
+    holds it. With ``margins="summed"``, which needs rounding, a count is hidden wherever it is a cell, and
+    each margin is the sum of the cells that are shown under it.
 
     The release has to be true. A pattern is refused when the true value of a count to hide lies outside the
     bounds in ``hidden``, and when rounding would show a count from 1 to the limit. The error names the count
@@ -169,9 +217,12 @@ def from_pattern(
         populations=truth.populations,
         tables={},
         rounding=rounding,
+        margins=margins,
     )
     release._check_head(head)
     counts = truth.counts
+    # under summed margins a count is printed as a count only where it is a cell
+    as_count = set(counts) if head.margins is None else _cells(truth)
     pattern = set(hide)
     for key in pattern:
         if key not in counts:
@@ -184,7 +235,7 @@ def from_pattern(
                     f"{key}: the true count is not within the bounds that the release states for a "
                     "hidden count"
                 )
-        elif head.rounding is not None and 1 <= value <= head.rounding[1]:
+        elif head.rounding is not None and 1 <= value <= head.rounding[1] and key in as_count:
             raise ValueError(
                 f"{key}: the rounding rule hides this count, and the pattern leaves it to be shown"
             )
@@ -194,15 +245,6 @@ def from_pattern(
             return None
         return value if head.rounding is None else _rounded(value, head.rounding[0])
 
-    tables = {
-        name: Table(
-            table.population,
-            table.rows,
-            table.columns,
-            {key: printed(key, value) for key, value in table.counts.items()},
-        )
-        for name, table in truth.tables.items()
-    }
     out = Release(
         cohort=truth.cohort,
         unit=truth.unit,
@@ -210,8 +252,9 @@ def from_pattern(
         k=k,
         hidden=head.hidden,
         populations=truth.populations,
-        tables=tables,
+        tables=_tables(truth, printed, head.margins),
         rounding=head.rounding,
+        margins=head.margins,
     )
     release.check(out)
     return out

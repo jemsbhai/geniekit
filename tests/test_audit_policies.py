@@ -208,6 +208,8 @@ def test_round_independent_rounds_every_count_on_its_own():
     # the total is rounded like any other count, and is not the sum of what is printed above it
     assert printed(1, 43) == one_way("all", "v", AB, [None, 45, 45])
     assert printed(3, 40) == one_way("all", "v", AB, [None, 40, 45])
+    # round-summed prints the same cells, and its total is the sum of the cells that are shown
+    assert policies.round_summed(two_levels(3, 40), 5).tables["v"] == one_way("all", "v", AB, [None, 40, 40])
     assert printed(0, 12) == one_way("all", "v", AB, [0, 10, 10])
     assert printed(394, 326) == one_way("all", "v", AB, [395, 325, 720])
     assert printed(15, 105, 11) == one_way("all", "v", AB, [20, 110, 120])

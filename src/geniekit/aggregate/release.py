@@ -11,6 +11,11 @@ count has a canonical key, made of its population and its variable=level terms i
 names: ``all``, ``all|sex=Female``, ``all|sex=Female&stage=IV``. Two tables that print the same margin
 therefore state the same count.
 
+A release that rounds can declare its margins as summed. Each margin is then the sum of the cells that are
+shown under it, and it is hidden when no cell under it is shown. Such a margin follows from the cells of
+its table, so it states nothing about the count in whose place it stands. The reader holds that count by
+the tables in which it is a cell and by the sums.
+
 :func:`read` is strict: a field, a file or a cell that the format does not account for makes the release
 malformed. :func:`reader` turns one or more releases into a :class:`geniekit.aggregate.audit.Reader` and
 derives every relation from the declarations. The cells of a classification sum to its margins, and the
@@ -36,6 +41,7 @@ from .audit import Reader, Result, Solver, solve
 __all__ = [
     "FORMAT",
     "MARKER",
+    "SUMMED",
     "Audit",
     "FormatError",
     "Population",
@@ -51,6 +57,7 @@ __all__ = [
 
 FORMAT = "geniekit-release/1"
 MARKER = "[c]"
+SUMMED = "summed"
 
 _POPULATION = re.compile(r"[a-z][a-z0-9_]*\Z")
 _VARIABLE = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z")
@@ -112,7 +119,9 @@ class Release:
 
     ``hidden`` holds the bounds that the policy gives a hidden count, the upper one being None when there
     is none. ``rounding`` is None when a shown count is exact, and otherwise the base to whose multiples
-    shown counts are rounded and the limit up to which counts are hidden instead.
+    shown counts are rounded and the limit up to which counts are hidden instead. ``margins`` is None when
+    a margin is a count like any other, and :data:`SUMMED` when each margin is the sum of the cells that
+    are shown under it, which needs rounding.
     """
 
     cohort: str
@@ -124,6 +133,7 @@ class Release:
     tables: Mapping[str, Table]
     rounding: tuple[int, int] | None = None
     marker: str = MARKER
+    margins: str | None = None
 
     def __post_init__(self) -> None:
         for name in ("populations", "tables"):
@@ -154,6 +164,31 @@ def _grid(populations: Mapping[str, Population], table: Table) -> list[list[str]
     ]
     grid.append([key(name, **{table.columns: column}) for column in levels[table.columns]] + [name])
     return grid
+
+
+def _cells(grid: list[list[str]]) -> list[str]:
+    """The keys of the cells of a table, which are its counts other than the margins."""
+    if len(grid[-1]) == 1:
+        return [row[0] for row in grid[:-1]]
+    return [count for row in grid[:-1] for count in row[:-1]]
+
+
+def _under(grid: list[list[str]]) -> list[tuple[str, tuple[str, ...]]]:
+    """Every margin of a table with the cells under it. The total comes last and is over all cells."""
+    body, margins = grid[:-1], grid[-1]
+    if len(margins) == 1:
+        return [(margins[0], tuple(row[0] for row in body))]
+    under = [(row[-1], tuple(row[:-1])) for row in body]
+    under += [(margins[j], tuple(row[j] for row in body)) for j in range(len(margins) - 1)]
+    under.append((margins[-1], tuple(count for row in body for count in row[:-1])))
+    return under
+
+
+def _stated(release: Release, grid: list[list[str]]) -> list[str]:
+    """The counts that a table of a release states: every one, or the cells alone under summed margins."""
+    if release.margins == SUMMED:
+        return _cells(grid)
+    return [count for row in grid for count in row]
 
 
 # ----------------------------------------------------------------------------- what the format demands
@@ -208,6 +243,10 @@ def _check_head(release: Release) -> None:
             and rounding[0] >= 2
         ),
         "rounding needs a base of at least 2 and a limit",
+    )
+    _need(
+        release.margins is None or (release.margins == SUMMED and rounding is not None),
+        f"margins are left out, or they are {SUMMED} in a release that rounds",
     )
 
 
@@ -281,7 +320,8 @@ def check(release: Release) -> None:
     _need(isinstance(release.tables, dict) and release.tables, "a release holds at least one table")
     for name, table in release.tables.items():
         _check_layout(release.populations, name, table)
-        expected = {count for row in _grid(release.populations, table) for count in row}
+        grid = _grid(release.populations, table)
+        expected = {count for row in grid for count in row}
         _need(
             isinstance(table.counts, dict) and set(table.counts) == expected,
             f"table {name}: the counts must be those of its layout, no more and no fewer",
@@ -296,6 +336,14 @@ def check(release: Release) -> None:
                     value % release.rounding[0] == 0,
                     f"table {name}, {count}: under rounding a shown count is a multiple of the base",
                 )
+        if release.margins == SUMMED:
+            for margin, cells in _under(grid):
+                shown = [table.counts[cell] for cell in cells if table.counts[cell] is not None]
+                _need(
+                    table.counts[margin] == (sum(shown) if shown else None),
+                    f"table {name}, {margin}: a summed margin is the sum of the cells shown under it, and "
+                    "it is hidden when none of them is shown",
+                )
 
 
 # ----------------------------------------------------------------------------- writing
@@ -303,6 +351,8 @@ def _log(release: Release) -> dict[str, object]:
     shown: dict[str, object] = {"rule": "exact"}
     if release.rounding is not None:
         shown = {"rule": "rounded", "base": release.rounding[0], "limit": release.rounding[1]}
+        if release.margins is not None:
+            shown["margins"] = release.margins
     populations: dict[str, object] = {}
     for name, population in release.populations.items():
         entry: dict[str, object] = {"label": population.label}
@@ -425,11 +475,17 @@ def read(folder: str | os.PathLike[str]) -> Release:
     log = _fields(loaded, top, (), "release.json")
     _need(log["format"] == FORMAT, f"release.json: the format must be {FORMAT}")
     bounds = _fields(log["hidden"], ("lower", "upper"), (), "release.json, hidden")
-    shown = _fields(log["shown"], ("rule",), ("base", "limit"), "release.json, shown")
+    shown = _fields(log["shown"], ("rule",), ("base", "limit", "margins"), "release.json, shown")
     rounding = None
+    margins = None
     if shown["rule"] == "rounded":
-        shown = _fields(shown, ("rule", "base", "limit"), (), "release.json, shown")
+        shown = _fields(shown, ("rule", "base", "limit"), ("margins",), "release.json, shown")
         rounding = (shown["base"], shown["limit"])
+        margins = shown.get("margins")
+        _need(
+            "margins" not in shown or margins == SUMMED,
+            f"release.json, shown: margins is left out, or it is {SUMMED}",
+        )
     else:
         _need(
             shown == {"rule": "exact"},
@@ -482,6 +538,7 @@ def read(folder: str | os.PathLike[str]) -> Release:
         tables=tables,
         rounding=rounding,
         marker=marker,
+        margins=margins,
     )
     check(release)
     return release
@@ -549,7 +606,8 @@ def reader(*releases: Release, cohort_size: int | None = None) -> Reader:
     """What a reader who holds these releases knows, as a :class:`geniekit.aggregate.audit.Reader`.
 
     ``cohort_size`` is the published number of patients in the cohort. It is a statement about the one
-    population that is not declared as a subset of another.
+    population that is not declared as a subset of another. A summed margin states no count: it follows
+    from the cells of its table, and the reader takes nothing more from it.
     """
     if not releases:
         raise ValueError("at least one release is needed")
@@ -565,9 +623,13 @@ def reader(*releases: Release, cohort_size: int | None = None) -> Reader:
     for release in releases:
         for table in release.tables.values():
             grid = _grid(release.populations, table)
+            stated = set(_stated(release, grid))
             for row in grid:
                 for count in row:
-                    _state(out, release, count, table.counts[count])
+                    if count in stated:
+                        _state(out, release, count, table.counts[count])
+                    else:
+                        out.count(count)
             for relation in _sums(grid):
                 sums.setdefault(relation)
     for total, parts in sums:
