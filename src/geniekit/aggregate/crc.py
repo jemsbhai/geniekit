@@ -19,10 +19,12 @@ The same function runs on any cohort that releases a liver metastasis flag
 
 from __future__ import annotations
 
+import dataclasses
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from geniekit.io.cohort import CohortData
@@ -32,7 +34,8 @@ from geniekit.lot.index import IndexSpec
 from . import model
 from .cohort import DAYS_PER_MONTH, analytic_table, first_index_cancers
 from .disclosure import DisclosureControl
-from .release import Table
+from .release import Statistics, Table, key
+from .stats import kaplan_meier
 from .summaries import (
     AggregateReport,
     early_failure_table,
@@ -54,6 +57,7 @@ CRC_GENES: tuple[str, ...] = ("APC", "TP53", "KRAS", "NRAS", "BRAF", "SMAD4")
 CRC_VARIANTS: dict[str, str] = {"BRAF_V600E": "BRAF p.V600E"}
 CRC_COMBINED: dict[str, tuple[str, ...]] = {"RAS_mut": ("KRAS", "NRAS")}
 LIVER_LABELS = {True: "Liver metastasis", False: "No liver metastasis"}
+TOTAL = "total"
 
 
 def _lines_bucket(n: int) -> str:
@@ -142,6 +146,144 @@ def _follow_up(table: pd.DataFrame, months: list[float]) -> list[str | None]:
     return classes
 
 
+def _number(value: float) -> str:
+    """A statistic as it is printed: a decimal number with one decimal place."""
+    return f"{round(float(value), 1) + 0.0:.1f}"
+
+
+def _quartiles(rows: pd.DataFrame) -> tuple[str | None, ...]:
+    """The median and the quartiles of the age at diagnosis; no values where no patient has an age."""
+    ages = pd.to_numeric(rows["age_dx_years"], errors="coerce").dropna()
+    if ages.empty:
+        return (None, None, None)
+    q1, median, q3 = (float(value) for value in ages.quantile([0.25, 0.5, 0.75]))
+    return (_number(median), _number(q1), _number(q3))
+
+
+def _curve(
+    days: pd.Series, events: pd.Series, months: list[float], *, failure: bool = False, median: bool = False
+) -> tuple[str | None, ...]:
+    """Kaplan-Meier estimates in percent at the horizons, each followed by its lower and its upper limit.
+
+    With ``failure`` the estimates are of the cumulative probability of the event, and otherwise of
+    survival. With ``median`` the median time in months comes last, and it has no value when it is not
+    reached. Where there is no patient, no estimate has a value.
+    """
+    if len(days) == 0:
+        return (None,) * (3 * len(months) + int(median))
+    km = kaplan_meier(days, events)
+    out: list[str | None] = []
+    for month in months:
+        estimate, low, high = km.at(month * DAYS_PER_MONTH)
+        if failure:
+            estimate, low, high = 1 - estimate, 1 - high, 1 - low
+        out += [_number(100 * estimate), _number(100 * low), _number(100 * high)]
+    if median:
+        out.append(None if math.isnan(km.median) else _number(km.median / DAYS_PER_MONTH))
+    return tuple(out)
+
+
+def _by_group(
+    table: pd.DataFrame,
+    truth: model.Truth,
+    members: Any,
+    layout: Table,
+    classes: Iterable[str] | None,
+    label: str,
+    columns: Iterable[str],
+    values: Callable[[pd.DataFrame], tuple[str | None, ...]],
+) -> Statistics | None:
+    """Statistics of each group of a two-way table of the truth, and of all groups together.
+
+    The groups are the levels of the column variable of ``layout``. The values of a group are taken over
+    the patients of the population who are in one of ``classes``, which are levels of the row variable,
+    and the line of the group rests on the cells of these classes in the group. Left out, the classes are
+    all levels but the one of the patients without a value. The line of all groups rests on the cells of
+    every group. There are no statistics when the truth lists none of the classes.
+    """
+    population, variable, by = layout.population, layout.rows, layout.columns
+    variables = truth.populations[population].variables
+    wanted = set(variables[variable]) - {model.MISSING} if classes is None else set(classes)
+    kept = [level for level in variables[variable] if level in wanted]
+    if not kept:
+        return None
+    if TOTAL in variables[by]:
+        raise ValueError(f"variable {by}: a level reads {TOTAL}, the label of the line of all groups")
+    of_class = np.array(model.classify(table[variable])[1], dtype=object)
+    of_group = np.array(model.classify(table[by])[1], dtype=object)
+    among = np.asarray(members, dtype=bool) & np.isin(of_class, kept)
+    rests_on: dict[str, tuple[str, ...]] = {}
+    lines: dict[str, tuple[str | None, ...]] = {}
+    for group in variables[by]:
+        rests_on[group] = tuple(key(population, **{variable: level, by: group}) for level in kept)
+        rows = table[among & (of_group == group)]
+        if len(rows) != sum(truth.counts[count] for count in rests_on[group]):
+            raise ValueError(f"statistics by {by}: a line is not taken over the patients of its cells")
+        lines[group] = values(rows)
+    rests_on[TOTAL] = tuple(count for group in variables[by] for count in rests_on[group])
+    lines[TOTAL] = values(table[among])
+    return Statistics(label, tuple(columns), rests_on, lines)
+
+
+def _statistics(
+    table: pd.DataFrame,
+    truth: model.Truth,
+    layouts: Mapping[str, Table],
+    members: Mapping[str, Any],
+    failure_months: list[float],
+    follow_up_months: list[float],
+) -> dict[str, Statistics]:
+    """The statistics of the report that are not functions of counts, under the names of their tables.
+
+    Age rests on the cell of the patients with a recorded age, survival on the cells of those who died and
+    of those who did not, and failure on the classes of the course.
+    """
+    estimate = "Kaplan-Meier estimate"
+    limits = "in percent, with log-log 95% limits"
+
+    def at(what: str, months: list[float]) -> list[str]:
+        names = (what, "lower limit", "upper limit")
+        return [f"{name} at {month:g} months" for month in months for name in names]
+
+    def survival(rows: pd.DataFrame) -> tuple[str | None, ...]:
+        return _curve(rows["os_from_index_days"], rows["died"].eq("Yes"), follow_up_months, median=True)
+
+    def failure(rows: pd.DataFrame) -> tuple[str | None, ...]:
+        return _curve(rows["failure_days"], rows["failure_event"], failure_months, failure=True)
+
+    plans: dict[str, tuple[Any, ...]] = {
+        "age_by_liver_mets": (
+            ("Yes",),
+            "Age at diagnosis in years, of the patients with a recorded age: median and quartiles",
+            ("median", "q1", "q3"),
+            _quartiles,
+        ),
+        "overall_survival_by_liver_mets": (
+            ("Yes", "No"),
+            f"Survival from the index event: {estimate} {limits}, and the median time in months of "
+            f"{DAYS_PER_MONTH:g} days",
+            (*at("survival %", follow_up_months), "median months"),
+            survival,
+        ),
+    }
+    for name in layouts:
+        if name.startswith("early_failure_by_"):
+            plans[name] = (
+                None,
+                f"Treatment failure after the start of the first line: {estimate} of the cumulative "
+                f"probability {limits}",
+                at("failure %", failure_months),
+                failure,
+            )
+    out: dict[str, Statistics] = {}
+    for name, (classes, label, columns, values) in plans.items():
+        layout = layouts[name]
+        lines = _by_group(table, truth, members[layout.population], layout, classes, label, columns, values)
+        if lines is not None:
+            out[name] = lines
+    return out
+
+
 def liver_metastasis_truth(
     data: CohortData,
     index: IndexSpec = "advanced",
@@ -173,6 +315,16 @@ def liver_metastasis_truth(
     disjoint classes, of which the counts of the report are sums: the course of each patient at the horizons
     in ``months``, whether the patient died, and the follow-up time in classes cut at ``survival_months``.
     The age table counts the patients with a recorded age, and each alteration has a table of its own.
+
+    The whole truth also holds the statistics of the report that are not functions of counts, under the
+    names of the tables that they belong to: the median and the quartiles of age, the Kaplan-Meier
+    estimates of survival at ``survival_months`` with their limits and the median time, and the
+    Kaplan-Meier estimates of failure at ``months`` with their limits. Each has a line for every group and
+    one for all groups. The line of a group rests on the cells that classify the patients over whom its
+    values are taken: the patients with a recorded age, those who died and those who did not, and the
+    classes of the course. The line of all groups rests on the cells of every group. Percentages, intervals
+    of proportions, risk differences and p-values are functions of the counts and are left to whoever
+    reads them.
 
     The result is patient-derived and unprotected: it is held in memory, and a policy of
     :mod:`geniekit.aggregate.policies` turns it into a release.
@@ -269,7 +421,12 @@ def liver_metastasis_truth(
                 tested & timed,
             )
             layouts["early_failure_by_msi_mmr"] = Table("tested_started", "failure_course", "msi_mmr")
-    return model.tabulate(table, layouts, cohort=data.label, parts=parts)
+    truth = model.tabulate(table, layouts, cohort=data.label, parts=parts)
+    members = {"all": np.ones(len(table), dtype=bool), **{name: part[1] for name, part in parts.items()}}
+    statistics = _statistics(table, truth, layouts, members, failure_months, follow_up_months)
+    truth = dataclasses.replace(truth, statistics=statistics)
+    model.check(truth)
+    return truth
 
 
 def liver_metastasis_report(

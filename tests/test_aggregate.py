@@ -533,6 +533,10 @@ def test_liver_metastasis_report_counts_each_patient_once():
     whole = aggregate.liver_metastasis_truth(crc, whole=True)
     early = base["early_failure_by_liver_mets"].frame
     assert whole.counts["started|failure_course=Failed by 6 months"] == early.loc["Total", "6 mo failed"]
+    # it also holds the statistics that are not functions of counts, with the values that the report prints
+    ages = base["age_by_liver_mets"].frame.loc["Liver metastasis", ["median", "q1", "q3"]]
+    of_group = whole.statistics["age_by_liver_mets"].values["Liver metastasis"]
+    assert of_group == tuple(f"{age:.1f}" for age in ages)
 
 
 def test_liver_metastasis_report_notes_carry_no_count():
