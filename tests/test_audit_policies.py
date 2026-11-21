@@ -385,6 +385,13 @@ def test_levels_with_a_comma_or_a_quotation_mark_are_written_and_read_back(tmp_p
         assert lines[2].startswith('"the ""first"" line",') and lines[3].startswith('"yes, timing unknown",')
         across = (folder / "tables" / "sex_by_timing.csv").read_text(encoding="utf-8").splitlines()
         assert across[0] == 'sex,none,"the ""first"" line","yes, timing unknown",total'
+    # a file of statistics is written and read back, and a line that rests on a hidden count is withheld
+    rests = {"none": (cell("all", timing="none"),), "unknown": (cell("all", timing="yes, timing unknown"),)}
+    age = release.Statistics("Age", ("median, in years",), rests, {"none": ("61.2",), "unknown": ("58.0",)})
+    made = policies.primary(dataclasses.replace(truth, statistics={"age": age}), 5)
+    release.write(made, tmp_path / "statistics")
+    read = release.read(tmp_path / "statistics").statistics["age"]
+    assert read.values == {"none": ("61.2",), "unknown": None}
 
 
 @pytest.mark.parametrize("cohort", ["CRC", "Prostate"])

@@ -11,14 +11,15 @@ patients by a fixed rule, and :func:`smallest` names the level with the fewest p
 refuses a truth whose counts do not add up.
 
 The populations and tables are those of the release format, so a truth and the release made from it share
-their declarations and the keys of their counts. A truth is not a release: nothing in the package writes
-one, and what is printed of one holds no count.
+their declarations and the keys of their counts. A truth can also hold statistics that are not functions
+of counts, in the lines of the release format, each with the cells that it rests on. A truth is not a
+release: nothing in the package writes one, and what is printed of one holds no count.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from numbers import Integral, Real
 from typing import Any
 
@@ -26,7 +27,7 @@ import numpy as np
 import pandas as pd
 
 from . import release
-from .release import FormatError, Population, Release, Table
+from .release import FormatError, Population, Release, Statistics, Table
 
 __all__ = [
     "LEFT_OUT",
@@ -53,16 +54,18 @@ class Truth:
     """The true tables of a cohort: its populations, and tables in which every count is exact.
 
     The populations and tables are those of :mod:`geniekit.aggregate.release`. ``unit`` says what a count
-    counts. A truth is held in memory only.
+    counts. ``statistics`` holds the values that are not functions of counts, as files of statistics of the
+    release format in which no line is withheld. A truth is held in memory only.
     """
 
     cohort: str
     unit: str
     populations: Mapping[str, Population]
     tables: Mapping[str, Table]
+    statistics: Mapping[str, Statistics] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        for name in ("populations", "tables"):
+        for name in ("populations", "tables", "statistics"):
             if isinstance(getattr(self, name), Mapping):
                 object.__setattr__(self, name, dict(getattr(self, name)))
 
@@ -77,7 +80,8 @@ class Truth:
     def __repr__(self) -> str:
         return (
             f"Truth(cohort={self.cohort!r}, unit={self.unit!r}, "
-            f"populations={len(self.populations)}, tables={len(self.tables)})"
+            f"populations={len(self.populations)}, tables={len(self.tables)}, "
+            f"statistics={len(self.statistics)})"
         )
 
 
@@ -86,7 +90,8 @@ def check(truth: Truth) -> None:
 
     Every count is a non-negative integer. In each table the cells sum to the margins and the margins to
     the population. Tables that hold the same count agree on it. A count of a part of a population is no
-    larger than the same count of that population.
+    larger than the same count of that population. Every line of statistics rests on cells of the tables
+    and holds its values.
     """
     if not isinstance(truth, Truth):
         raise FormatError("not a truth")
@@ -98,8 +103,13 @@ def check(truth: Truth) -> None:
         hidden=(0, None),
         populations=truth.populations,
         tables=truth.tables,
+        statistics=truth.statistics,
     )
     release.check(shown)
+    for name, statistics in truth.statistics.items():
+        for label, line in statistics.values.items():
+            if line is None:
+                raise ValueError(f"statistics {name}, line {label}: a truth holds every value")
     counts: dict[str, int] = {}
     for name, table in truth.tables.items():
         for key, value in table.counts.items():

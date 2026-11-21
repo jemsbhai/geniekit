@@ -18,6 +18,10 @@ Two policies search. :func:`audited_suppression` starts from ``primary`` and :fu
 ``round-summed``. Each hides further counts, round after round, until the audit of the release passes or
 nothing is left that could help.
 
+A truth can hold statistics that are not functions of counts, such as a median. Every policy treats them
+alike: a line of statistics is released as it is when every count that it rests on is shown, and it is
+withheld otherwise. No policy changes a value.
+
 Every release made here is true for its truth: the true value of each count lies within what the reader of
 the release is told about that count. Whether a release protects its small counts is another question, and
 the audit of :mod:`geniekit.aggregate.release` answers it.
@@ -26,13 +30,13 @@ the audit of :mod:`geniekit.aggregate.release` answers it.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from numbers import Integral
 
 from . import model, release
 from .audit import Reader, Solver
 from .model import Truth
-from .release import Audit, Release, Table
+from .release import Audit, Release, Statistics, Table
 
 __all__ = [
     "BASES",
@@ -150,6 +154,30 @@ def _tables(truth: Truth, printed: Callable[[str, int], int | None], margins: st
     return tables
 
 
+def _with_statistics(truth: Truth, shown: Release) -> Release:
+    """A release with the statistics of its truth, each line released or withheld by the one rule.
+
+    A line keeps its values when the release shows every count that the line rests on, and it is withheld
+    when the release hides one of them.
+    """
+    if not truth.statistics:
+        return shown
+    hidden = release._hidden(shown)
+    files = {
+        name: Statistics(
+            statistics.label,
+            statistics.columns,
+            statistics.rests_on,
+            {
+                label: None if any(count in hidden for count in counts) else statistics.values[label]
+                for label, counts in statistics.rests_on.items()
+            },
+        )
+        for name, statistics in truth.statistics.items()
+    }
+    return replace(shown, statistics=files)
+
+
 def _apply(truth: Truth, by: Rule) -> Release:
     model.check(truth)
     out = Release(
@@ -163,6 +191,7 @@ def _apply(truth: Truth, by: Rule) -> Release:
         rounding=by.rounding,
         margins=by.margins,
     )
+    out = _with_statistics(truth, out)
     release.check(out)
     return out
 
@@ -208,6 +237,9 @@ def from_pattern(
     The release has to be true. A pattern is refused when the true value of a count to hide lies outside the
     bounds in ``hidden``, and when rounding would show a count from 1 to the limit. The error names the count
     and does not show its value.
+
+    A line of the statistics of the truth is released when the pattern leaves every count that it rests on
+    to be shown, and it is withheld otherwise.
     """
     model.check(truth)
     head = Release(
@@ -258,6 +290,7 @@ def from_pattern(
         rounding=head.rounding,
         margins=head.margins,
     )
+    out = _with_statistics(truth, out)
     release.check(out)
     return out
 

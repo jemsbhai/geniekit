@@ -16,6 +16,14 @@ shown under it, and it is hidden when no cell under it is shown. Such a margin f
 its table, so it states nothing about the count in whose place it stands. The reader holds that count by
 the tables in which it is a cell and by the sums.
 
+A release can also hold files of statistics, under ``statistics``, and its log then declares them. They
+hold values that are not functions of counts, such as a median or a Kaplan-Meier estimate. Each line of
+such a file rests on counts that the log names: the cells that classify the patients over whom the values
+of the line are taken. A line is released only when every one of these counts is shown. Otherwise the
+marker stands in each of its places. Where there is no value, as for a median that is not reached, the
+file prints ``[z]``, for not applicable. A statistic that is a function of counts, such as a percentage,
+is in no release: whoever reads the counts computes it. The reader takes nothing from the statistics.
+
 :func:`read` is strict: a field, a file or a cell that the format does not account for makes the release
 malformed. :func:`reader` turns one or more releases into a :class:`geniekit.aggregate.audit.Reader` and
 derives every relation from the declarations. The cells of a classification sum to its margins, and the
@@ -41,11 +49,13 @@ from .audit import Reader, Result, Solver, solve
 __all__ = [
     "FORMAT",
     "MARKER",
+    "NOT_APPLICABLE",
     "SUMMED",
     "Audit",
     "FormatError",
     "Population",
     "Release",
+    "Statistics",
     "Table",
     "audit",
     "check",
@@ -57,15 +67,18 @@ __all__ = [
 
 FORMAT = "geniekit-release/1"
 MARKER = "[c]"
+NOT_APPLICABLE = "[z]"
 SUMMED = "summed"
 
 _POPULATION = re.compile(r"[a-z][a-z0-9_]*\Z")
 _VARIABLE = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z")
 _TABLE = re.compile(r"[a-z0-9][a-z0-9_-]*\Z")
 _INTEGER = re.compile(r"(0|[1-9][0-9]*)\Z")
+_NUMBER = re.compile(r"-?(0|[1-9][0-9]*)(\.[0-9]+)?\Z")
 _RESERVED = frozenset("|&=")
 _TOTAL = "total"
 _COUNT = "count"
+_GROUP = "group"
 
 
 class FormatError(ValueError):
@@ -114,14 +127,47 @@ class Table:
 
 
 @dataclass(frozen=True)
+class Statistics:
+    """A file of statistics: values that are not functions of counts, in lines that rest on counts.
+
+    ``label`` says what the values are. ``columns`` names the values of a line. ``rests_on`` maps the label
+    of each line to the keys of the counts that the line rests on, which are the cells that classify the
+    patients over whom its values are taken. ``values`` maps the label of each line to its values, one for
+    each column, or to None for a line that is withheld.
+
+    A value is the text of a decimal number as it is printed, so the precision of a statistic is part of
+    what is released. It is None where there is no value, as for a median that is not reached or for a
+    group without patients, and :data:`NOT_APPLICABLE` is then printed.
+    """
+
+    label: str
+    columns: tuple[str, ...]
+    rests_on: Mapping[str, tuple[str, ...]]
+    values: Mapping[str, tuple[str | None, ...] | None]
+
+    def __post_init__(self) -> None:
+        if isinstance(self.columns, list):
+            object.__setattr__(self, "columns", tuple(self.columns))
+        for name in ("rests_on", "values"):
+            held = getattr(self, name)
+            if isinstance(held, Mapping):
+                fixed = {
+                    label: tuple(line) if isinstance(line, list | tuple) else line
+                    for label, line in held.items()
+                }
+                object.__setattr__(self, name, fixed)
+
+
+@dataclass(frozen=True)
 class Release:
-    """What a policy releases: the declarations of the log, and the tables.
+    """What a policy releases: the declarations of the log, the tables, and any files of statistics.
 
     ``hidden`` holds the bounds that the policy gives a hidden count, the upper one being None when there
     is none. ``rounding`` is None when a shown count is exact, and otherwise the base to whose multiples
     shown counts are rounded and the limit up to which counts are hidden instead. ``margins`` is None when
     a margin is a count like any other, and :data:`SUMMED` when each margin is the sum of the cells that
-    are shown under it, which needs rounding.
+    are shown under it, which needs rounding. ``statistics`` maps the name of each file of statistics to
+    its lines, and it is empty in a release of counts alone.
     """
 
     cohort: str
@@ -134,9 +180,10 @@ class Release:
     rounding: tuple[int, int] | None = None
     marker: str = MARKER
     margins: str | None = None
+    statistics: Mapping[str, Statistics] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        for name in ("populations", "tables"):
+        for name in ("populations", "tables", "statistics"):
             if isinstance(getattr(self, name), Mapping):
                 object.__setattr__(self, name, dict(getattr(self, name)))
         for name in ("hidden", "rounding"):
@@ -191,6 +238,16 @@ def _stated(release: Release, grid: list[list[str]]) -> list[str]:
     return [count for row in grid for count in row]
 
 
+def _hidden(release: Release) -> set[str]:
+    """The counts that a table of a release states and does not show."""
+    return {
+        count
+        for table in release.tables.values()
+        for count in _stated(release, _grid(release.populations, table))
+        if table.counts[count] is None
+    }
+
+
 # ----------------------------------------------------------------------------- what the format demands
 def _need(condition: object, message: str) -> None:
     if not condition:
@@ -203,6 +260,13 @@ def _is_count(value: object) -> bool:
 
 def _is_text(value: object) -> bool:
     return isinstance(value, str) and value != "" and value == value.strip() and value.isprintable()
+
+
+def _is_number(value: object) -> bool:
+    """Whether a value is the text of a decimal number: digits, at most one point, and no zero with a sign."""
+    if not isinstance(value, str) or _NUMBER.match(value) is None:
+        return False
+    return not (value.startswith("-") and not value.strip("-0."))
 
 
 def _ancestors(populations: Mapping[str, Population], name: str) -> list[str]:
@@ -312,8 +376,82 @@ def _check_layout(populations: Mapping[str, Population], name: Any, table: Any) 
     )
 
 
+def _check_statistics(release: Release) -> None:
+    """The files of statistics of a release: their declarations, their values and the rule of release."""
+    files = release.statistics
+    _need(isinstance(files, dict), "the statistics must be a mapping from the name of a file to its lines")
+    if not files:
+        return
+    _need(
+        release.marker != NOT_APPLICABLE and not _is_number(release.marker),
+        f"with statistics, the marker must be a text other than {NOT_APPLICABLE} that cannot be taken for a "
+        "number",
+    )
+    cells = {
+        count for table in release.tables.values() for count in _cells(_grid(release.populations, table))
+    }
+    hidden = _hidden(release)
+    for name, statistics in files.items():
+        where = f"statistics {name}"
+        _need(
+            isinstance(name, str) and _TABLE.match(name),
+            f"statistics {name!r}: a name holds lower-case letters, digits, hyphens and the character _",
+        )
+        _need(isinstance(statistics, Statistics), f"{where}: not a file of statistics")
+        _need(_is_text(statistics.label), f"{where}: the label must be a text that is not empty")
+        columns = statistics.columns
+        _need(
+            isinstance(columns, tuple)
+            and columns
+            and all(_is_text(column) for column in columns)
+            and len(set(columns)) == len(columns),
+            f"{where}: the columns must be distinct texts, and at least one is needed",
+        )
+        rests_on, values = statistics.rests_on, statistics.values
+        _need(
+            isinstance(rests_on, dict) and rests_on and all(_is_text(label) for label in rests_on),
+            f"{where}: at least one line is needed, and each is labeled with a text that is not empty",
+        )
+        _need(
+            isinstance(values, dict) and set(values) == set(rests_on),
+            f"{where}: the values must be those of its lines, no more and no fewer",
+        )
+        for label, counts in rests_on.items():
+            _need(
+                isinstance(counts, tuple)
+                and counts
+                and all(isinstance(count, str) for count in counts)
+                and len(set(counts)) == len(counts),
+                f"{where}, line {label}: a line rests on at least one count, and on none twice",
+            )
+            for count in counts:
+                _need(
+                    count in cells,
+                    f"{where}, line {label}: it rests on {count}, which is not a cell of a table of the "
+                    "release",
+                )
+            line = values[label]
+            if line is None:
+                continue
+            _need(
+                isinstance(line, tuple)
+                and len(line) == len(columns)
+                and all(value is None or _is_number(value) for value in line),
+                f"{where}, line {label}: one value for each column is needed, and a value is the text of a "
+                "decimal number, or None where there is none",
+            )
+            _need(
+                not any(count in hidden for count in counts),
+                f"{where}, line {label}: a line is released only when every count that it rests on is shown",
+            )
+
+
 def check(release: Release) -> None:
-    """Raise :class:`FormatError` unless a release follows the format."""
+    """Raise :class:`FormatError` unless a release follows the format.
+
+    This includes the rule of the files of statistics: a line holds values only when every count that it
+    rests on is shown.
+    """
     _need(isinstance(release, Release), "not a release")
     _check_head(release)
     _check_populations(release.populations)
@@ -344,6 +482,7 @@ def check(release: Release) -> None:
                     f"table {name}, {margin}: a summed margin is the sum of the cells shown under it, and "
                     "it is hidden when none of them is shown",
                 )
+    _check_statistics(release)
 
 
 # ----------------------------------------------------------------------------- writing
@@ -366,7 +505,7 @@ def _log(release: Release) -> dict[str, object]:
         if table.columns is not None:
             layout["columns"] = table.columns
         tables[name] = layout
-    return {
+    log: dict[str, object] = {
         "format": FORMAT,
         "cohort": release.cohort,
         "unit": release.unit,
@@ -378,6 +517,16 @@ def _log(release: Release) -> dict[str, object]:
         "populations": populations,
         "tables": tables,
     }
+    if release.statistics:
+        log["statistics"] = {
+            name: {
+                "label": statistics.label,
+                "columns": list(statistics.columns),
+                "rests_on": {label: list(counts) for label, counts in statistics.rests_on.items()},
+            }
+            for name, statistics in release.statistics.items()
+        }
+    return log
 
 
 def _labels(populations: Mapping[str, Population], table: Table) -> tuple[list[str], list[str]]:
@@ -398,8 +547,26 @@ def _table_text(release: Release, table: Table) -> str:
     return out.getvalue()
 
 
+def _statistics_text(release: Release, statistics: Statistics) -> str:
+    out = io.StringIO()
+    lines = csv.writer(out, lineterminator="\n")
+    lines.writerow([_GROUP, *statistics.columns])
+    for label in statistics.rests_on:
+        line = statistics.values[label]
+        if line is None:
+            cells = [release.marker] * len(statistics.columns)
+        else:
+            cells = [NOT_APPLICABLE if value is None else value for value in line]
+        lines.writerow([label, *cells])
+    return out.getvalue()
+
+
 def write(release: Release, folder: str | os.PathLike[str]) -> None:
-    """Write a release to a folder that does not exist yet or is empty."""
+    """Write a release to a folder that does not exist yet or is empty.
+
+    The folder gets the log, the folder ``tables`` and, for a release with statistics, the folder
+    ``statistics``.
+    """
     check(release)
     target = Path(folder)
     if target.exists() and (not target.is_dir() or any(target.iterdir())):
@@ -410,6 +577,11 @@ def write(release: Release, folder: str | os.PathLike[str]) -> None:
     for name, table in release.tables.items():
         path = target / "tables" / f"{name}.csv"
         path.write_text(_table_text(release, table), encoding="utf-8", newline="\n")
+    if release.statistics:
+        (target / "statistics").mkdir()
+        for name, statistics in release.statistics.items():
+            path = target / "statistics" / f"{name}.csv"
+            path.write_text(_statistics_text(release, statistics), encoding="utf-8", newline="\n")
 
 
 # ----------------------------------------------------------------------------- reading
@@ -451,20 +623,91 @@ def _read_cells(path: Path, marker: str, header: list[str], labels: list[str]) -
     return cells
 
 
+def _read_values(
+    path: Path, marker: str, columns: list[str], labels: list[str]
+) -> dict[str, tuple[str | None, ...] | None]:
+    name = f"statistics/{path.name}"
+    try:
+        lines = list(csv.reader(io.StringIO(path.read_text(encoding="utf-8"))))
+    except (UnicodeDecodeError, csv.Error) as exc:
+        raise FormatError(f"{name}: the file cannot be read: {exc}") from exc
+    header = [_GROUP, *columns]
+    _need(bool(lines) and lines[0] == header, f"{name}: the first line must be {','.join(header)}")
+    _need(len(lines) == len(labels) + 1, f"{name}: {len(labels)} lines are expected below the first")
+    values: dict[str, tuple[str | None, ...] | None] = {}
+    for label, line in zip(labels, lines[1:], strict=True):
+        _need(bool(line) and line[0] == label, f"{name}: a line that starts with {label} is expected")
+        _need(len(line) == len(header), f"{name}, line {label}: {len(columns)} values are expected")
+        for cell in line[1:]:
+            _need(
+                cell in (marker, NOT_APPLICABLE) or _is_number(cell),
+                f"{name}, line {label}: {cell!r} is neither a number, nor {NOT_APPLICABLE}, nor the marker",
+            )
+        withheld = [cell == marker for cell in line[1:]]
+        _need(
+            all(withheld) or not any(withheld),
+            f"{name}, line {label}: a line is withheld as a whole, with the marker in each place, or not "
+            "at all",
+        )
+        values[label] = (
+            None if all(withheld) else tuple(None if cell == NOT_APPLICABLE else cell for cell in line[1:])
+        )
+    return values
+
+
+def _read_statistics(source: Path, declared: Any, marker: str) -> dict[str, Statistics]:
+    """The files of statistics that a log declares, read from the folder ``statistics``."""
+    _need(
+        isinstance(declared, dict) and declared,
+        "release.json, statistics: the field is left out, or it declares at least one file",
+    )
+    for name in declared:
+        _need(
+            _TABLE.match(name),
+            f"statistics {name!r}: a name holds lower-case letters, digits, hyphens and the character _",
+        )
+    files = sorted(entry.name for entry in (source / "statistics").iterdir())
+    _need(
+        files == sorted(f"{name}.csv" for name in declared),
+        "statistics: one file for every declared file of statistics and nothing else is expected, not "
+        f"{files}",
+    )
+    statistics: dict[str, Statistics] = {}
+    for name, value in declared.items():
+        where = f"release.json, statistics {name}"
+        entry = _fields(value, ("label", "columns", "rests_on"), (), where)
+        columns, rests_on = entry["columns"], entry["rests_on"]
+        _need(
+            isinstance(columns, list) and all(isinstance(column, str) for column in columns),
+            f"{where}: the columns are a list of texts",
+        )
+        _need(
+            isinstance(rests_on, dict) and all(isinstance(counts, list) for counts in rests_on.values()),
+            f"{where}: each line needs the list of the counts that it rests on",
+        )
+        path = source / "statistics" / f"{name}.csv"
+        _need(path.is_file(), f"statistics/{name}.csv: not a file")
+        values = _read_values(path, marker, columns, list(rests_on))
+        statistics[name] = Statistics(entry["label"], columns, rests_on, values)
+    return statistics
+
+
 def read(folder: str | os.PathLike[str]) -> Release:
     """Read a release from its folder, or raise :class:`FormatError`.
 
     The folder must hold ``release.json`` and ``tables`` and nothing else, and ``tables`` one file for
-    every declared table and nothing else.
+    every declared table and nothing else. Where the log declares statistics, and only there, the folder
+    also holds ``statistics``, with one file for every declared file of statistics and nothing else.
     """
     source = Path(folder)
     _need(source.is_dir(), f"{source.name}: not a folder")
     found = sorted(entry.name for entry in source.iterdir())
     _need(
-        found == ["release.json", "tables"]
+        found in (["release.json", "tables"], ["release.json", "statistics", "tables"])
         and (source / "release.json").is_file()
         and (source / "tables").is_dir(),
-        f"a release folder holds the file release.json and the folder tables and nothing else, not {found}",
+        "a release folder holds the file release.json, the folder tables, the folder statistics where the "
+        f"log declares statistics, and nothing else, not {found}",
     )
     try:
         text = (source / "release.json").read_text(encoding="utf-8")
@@ -472,8 +715,13 @@ def read(folder: str | os.PathLike[str]) -> Release:
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise FormatError(f"release.json cannot be read: {exc}") from exc
     top = ("format", "cohort", "unit", "policy", "k", "marker", "hidden", "shown", "populations", "tables")
-    log = _fields(loaded, top, (), "release.json")
+    log = _fields(loaded, top, ("statistics",), "release.json")
     _need(log["format"] == FORMAT, f"release.json: the format must be {FORMAT}")
+    _need(
+        ("statistics" in found) == ("statistics" in log)
+        and ("statistics" not in found or (source / "statistics").is_dir()),
+        "the folder statistics is there where the log declares statistics, and only there",
+    )
     bounds = _fields(log["hidden"], ("lower", "upper"), (), "release.json, hidden")
     shown = _fields(log["shown"], ("rule",), ("base", "limit", "margins"), "release.json, shown")
     rounding = None
@@ -528,6 +776,7 @@ def read(folder: str | os.PathLike[str]) -> Release:
             for count, value in zip(keys, values, strict=True)
         }
         tables[name] = Table(layout.population, layout.rows, layout.columns, counts)
+    statistics = _read_statistics(source, log["statistics"], marker) if "statistics" in log else {}
     release = Release(
         cohort=log["cohort"],
         unit=log["unit"],
@@ -539,6 +788,7 @@ def read(folder: str | os.PathLike[str]) -> Release:
         rounding=rounding,
         marker=marker,
         margins=margins,
+        statistics=statistics,
     )
     check(release)
     return release
@@ -607,7 +857,8 @@ def reader(*releases: Release, cohort_size: int | None = None) -> Reader:
 
     ``cohort_size`` is the published number of patients in the cohort. It is a statement about the one
     population that is not declared as a subset of another. A summed margin states no count: it follows
-    from the cells of its table, and the reader takes nothing more from it.
+    from the cells of its table, and the reader takes nothing more from it. The reader takes nothing from
+    files of statistics either: what a median or an estimate tells about a count is outside it.
     """
     if not releases:
         raise ValueError("at least one release is needed")
