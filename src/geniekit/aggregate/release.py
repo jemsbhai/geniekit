@@ -37,6 +37,12 @@ every pair of corresponding counts is a count of its own, whether the two popula
 release or in two. For a filtered population, each count is the sum of the cells of the cohort over the
 chosen levels, and every cell that this brings in is tied to its margins, one variable at a time, down to
 the size of the cohort. :func:`audit` solves and reports.
+
+Beyond these relations the reader links two tables only through the counts that both state. It can be made
+stronger: ``joint`` names groups of variables of the cohort, and for each group the reader then requires
+that one table of all its variables exists, whose margins are the counts with fewer of these variables.
+With three variables of which each pair has a two-way table in a release, this is a three-way table whose
+two-way margins agree with those tables.
 """
 
 from __future__ import annotations
@@ -47,7 +53,7 @@ import itertools
 import json
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -924,6 +930,54 @@ def _sums(grid: list[list[str]]) -> list[tuple[str, tuple[str, ...]]]:
     return sums
 
 
+class _Cells:
+    """Cells of the cohort that further relations bring in, and the sums that tie them to their margins.
+
+    :meth:`cell` gives the key of a count of the cohort and declares the count when no statement has named
+    it yet, judged or not as ``target`` says. :meth:`close` then states, for every count that was asked
+    for and for each variable of which it holds a level, that the sum over all levels of that variable is
+    the count without the variable. It applies this to the counts that it brings in as well, until none is
+    new, so the cells are tied to all their margins, down to the size of the cohort, one variable at a time.
+    A sum that a table has stated already is not stated again.
+    """
+
+    def __init__(
+        self,
+        out: Reader,
+        sums: dict[tuple[str, tuple[str, ...]], None],
+        levels: Mapping[str, tuple[str, ...]],
+        cohort: str,
+        target: bool,
+    ) -> None:
+        self.out, self.sums, self.levels, self.cohort, self.target = out, sums, levels, cohort, target
+        self.known = set(out.keys)
+        self.waiting: list[dict[str, str]] = []
+        self.queued: set[str] = set()
+
+    def cell(self, terms: dict[str, str]) -> str:
+        count = key(self.cohort, **terms)
+        if count not in self.known:
+            self.out.count(count, target=self.target)
+            self.known.add(count)
+        if count not in self.queued:
+            self.queued.add(count)
+            self.waiting.append(terms)
+        return count
+
+    def state(self, total: str, parts: tuple[str, ...]) -> None:
+        if (total, parts) not in self.sums:
+            self.sums[total, parts] = None
+            self.out.total(total, parts)
+
+    def close(self) -> None:
+        while self.waiting:
+            terms = self.waiting.pop()
+            for variable in terms:
+                rest = {other: level for other, level in terms.items() if other != variable}
+                parts = tuple(self.cell({**rest, variable: level}) for level in self.levels[variable])
+                self.state(self.cell(rest), parts)
+
+
 def _tie(
     out: Reader,
     sums: dict[tuple[str, tuple[str, ...]], None],
@@ -934,33 +988,12 @@ def _tie(
     """State the counts of a filtered population as sums of cells of the cohort, and tie those cells.
 
     Each count of the population is the sum of the cells of the cohort over the chosen levels, with one
-    cell for each combination of levels when several variables filter. For every count that this brings
-    in, and for each variable of which the count holds a level, the sum over all levels of that variable is
-    the count without the variable. That is applied to the counts that it brings in as well, until none is
-    new, so the cells of the cohort over the variables in play are tied to all their margins, down to the
-    size of the cohort. A count that is brought in is declared like any other, and so it is judged.
+    cell for each combination of levels when several variables filter. These cells are tied to their
+    margins as :class:`_Cells` has it. A count that is brought in is declared like any other, and so it is
+    judged.
     """
     population = populations[name]
-    levels = {**population.variables, **populations[cohort].variables}
-    known = set(out.keys)
-    waiting: list[dict[str, str]] = []
-    queued: set[str] = set()
-
-    def cell(terms: dict[str, str]) -> str:
-        count = key(cohort, **terms)
-        if count not in known:
-            out.count(count)
-            known.add(count)
-        if count not in queued:
-            queued.add(count)
-            waiting.append(terms)
-        return count
-
-    def state(total: str, parts: tuple[str, ...]) -> None:
-        if (total, parts) not in sums:
-            sums[total, parts] = None
-            out.total(total, parts)
-
+    cells = _Cells(out, sums, {**population.variables, **populations[cohort].variables}, cohort, True)
     chosen = [
         dict(zip(population.where, combination, strict=True))
         for combination in itertools.product(*population.where.values())
@@ -968,15 +1001,46 @@ def _tie(
     for count in out.keys:
         head, terms = _terms(count)
         if head == name:
-            state(count, tuple(cell({**terms, **choice}) for choice in chosen))
-    while waiting:
-        terms = waiting.pop()
-        for variable in terms:
-            rest = {other: level for other, level in terms.items() if other != variable}
-            state(cell(rest), tuple(cell({**rest, variable: level}) for level in levels[variable]))
+            cells.state(count, tuple(cells.cell({**terms, **choice}) for choice in chosen))
+    cells.close()
 
 
-def reader(*releases: Release, cohort_size: int | None = None) -> Reader:
+def _named(joint: Any) -> tuple[tuple[str, ...], ...]:
+    """The groups of variables that ``joint`` names, or an error that says what is wrong with it."""
+    if isinstance(joint, str):
+        raise TypeError("joint takes groups of variables, and a text is not a group of them")
+    groups: list[tuple[str, ...]] = []
+    for group in joint:
+        if isinstance(group, str):
+            raise TypeError("joint takes groups of variables, and a group is given as the names in it")
+        names = tuple(group)
+        if not all(isinstance(name, str) for name in names):
+            raise TypeError("joint takes groups of variables, and a variable is given by its name")
+        if len(names) < 2 or len(set(names)) != len(names):
+            raise ValueError("a joint table is of two or more variables, each named once")
+        groups.append(names)
+    return tuple(groups)
+
+
+def _join(
+    out: Reader,
+    sums: dict[tuple[str, tuple[str, ...]], None],
+    levels: Mapping[str, tuple[str, ...]],
+    cohort: str,
+    group: tuple[str, ...],
+) -> None:
+    """Require that one table of a group of variables of the cohort exists, and tie its cells.
+
+    The cells of the joint table are tied to their margins as :class:`_Cells` has it. A count that this
+    brings in carries relations and is not judged, so the same counts are judged with it and without it.
+    """
+    cells = _Cells(out, sums, levels, cohort, False)
+    for combination in itertools.product(*(levels[name] for name in group)):
+        cells.cell(dict(zip(group, combination, strict=True)))
+    cells.close()
+
+
+def reader(*releases: Release, cohort_size: int | None = None, joint: Iterable[Iterable[str]] = ()) -> Reader:
     """What a reader who holds these releases knows, as a :class:`geniekit.aggregate.audit.Reader`.
 
     ``cohort_size`` is the published number of patients in the cohort. It is a statement about the one
@@ -989,6 +1053,13 @@ def reader(*releases: Release, cohort_size: int | None = None) -> Reader:
     patients and a table of some of them are thereby held together through the counts that they share.
     The reader sums over one variable at a time, and it does not require that one joint table of all
     variables of the cohort exists.
+
+    ``joint`` makes the reader stronger. It names groups of two or more variables of the cohort, and for
+    each group the reader requires that one table of all its variables exists: the cells of that table are
+    counts of the cohort, and they sum, one variable at a time, to the counts with fewer of the variables.
+    A count that this brings in carries relations and is not judged, so the same counts are judged with
+    ``joint`` and without it. For three variables of which each pair has a two-way table in the releases,
+    the reader then holds a three-way table whose two-way margins agree with those tables.
     """
     if not releases:
         raise ValueError("at least one release is needed")
@@ -1027,18 +1098,29 @@ def reader(*releases: Release, cohort_size: int | None = None) -> Reader:
     for name, population in populations.items():
         if population.where:
             _tie(out, sums, populations, cohort, name)
+    levels = populations[cohort].variables
+    for group in _named(joint):
+        for name in group:
+            if name not in levels:
+                raise ValueError(f"joint: {name!r} is not a variable of the cohort in these releases")
+        _join(out, sums, levels, cohort, group)
     return out
 
 
 # ----------------------------------------------------------------------------- the audit
 @dataclass(frozen=True)
 class Audit:
-    """The outcome of :func:`audit`: the threshold, what was held, and the reader's findings."""
+    """The outcome of :func:`audit`: the threshold, what was held, and the reader's findings.
+
+    ``joint`` holds the groups of variables for which the reader required a joint table. It is empty for
+    the reader that links tables through the counts that they state and through nothing else.
+    """
 
     k: int
     cohort_size: int | None
     releases: int
     result: Result
+    joint: tuple[tuple[str, ...], ...] = ()
 
     @property
     def passes(self) -> bool | None:
@@ -1064,6 +1146,9 @@ class Audit:
             f"audited: {held}, threshold k = {self.k}, published cohort size {size}",
             f"counts judged: {len(self.result.findings)}",
         ]
+        if self.joint:
+            groups = "; ".join(" by ".join(group) for group in self.joint)
+            lines.insert(2, f"joint tables required: {groups}")
         if self.result.consistent is False:
             lines.append(
                 "the statements contradict each other: no assignment of the counts agrees with all of them"
@@ -1080,6 +1165,7 @@ def audit(
     *sources: Release | str | os.PathLike[str],
     k: int | None = None,
     cohort_size: int | None = None,
+    joint: Iterable[Iterable[str]] = (),
     values: str = "sensitive",
     time_limit: float | None = 10.0,
     solver: Solver | None = None,
@@ -1088,8 +1174,11 @@ def audit(
     """Audit one release, or several held together, against the reader of :mod:`geniekit.aggregate.audit`.
 
     A source is a :class:`Release` or the folder of one. ``k`` is the threshold of the audit; left out, it
-    is the one that the releases declare, and they must then declare the same. The other options are those
-    of :func:`geniekit.aggregate.audit.solve`. A release that is malformed raises :class:`FormatError`.
+    is the one that the releases declare, and they must then declare the same. ``joint`` names groups of
+    variables of the cohort for which the reader requires a joint table, as :func:`reader` has it; the
+    same counts are judged with it and without it, and the audit that comes back says what was required.
+    The other options are those of :func:`geniekit.aggregate.audit.solve`. A release that is malformed
+    raises :class:`FormatError`.
     """
     releases = [source if isinstance(source, Release) else read(source) for source in sources]
     if not releases:
@@ -1099,6 +1188,7 @@ def audit(
         if len(declared) != 1:
             raise ValueError("the releases declare different thresholds, so k must be given")
         k = declared.pop()
-    held = reader(*releases, cohort_size=cohort_size)
+    groups = _named(joint)
+    held = reader(*releases, cohort_size=cohort_size, joint=groups)
     result = solve(held, k, values=values, time_limit=time_limit, solver=solver, arithmetic=arithmetic)
-    return Audit(k=result.k, cohort_size=cohort_size, releases=len(releases), result=result)
+    return Audit(k=result.k, cohort_size=cohort_size, releases=len(releases), result=result, joint=groups)
