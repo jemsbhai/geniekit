@@ -4,7 +4,9 @@ A release shows some counts and hides others. The true tables hold every count a
 from a table with one row per patient, they are never written to disk, and a policy turns them into a
 :class:`geniekit.aggregate.release.Release`.
 
-:func:`tabulate` counts one-way and two-way classifications of the cohort and of declared parts of it.
+:func:`tabulate` counts one-way and two-way classifications of the cohort and of declared parts of it. A
+part is given by its members, or it is a filtered population: the patients who have chosen levels of one
+or more variables, which the truth then declares as the release format has it.
 :func:`classify` says what the levels of a variable are: the values as text, in ascending order, with the
 patients who have no value in a level of their own. :func:`routine` lists the routine tables of a table of
 patients by a fixed rule, and :func:`smallest` names the level with the fewest patients. :func:`check`
@@ -18,6 +20,7 @@ release: nothing in the package writes one, and what is printed of one holds no 
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from numbers import Integral, Real
@@ -90,8 +93,9 @@ def check(truth: Truth) -> None:
 
     Every count is a non-negative integer. In each table the cells sum to the margins and the margins to
     the population. Tables that hold the same count agree on it. A count of a part of a population is no
-    larger than the same count of that population. Every line of statistics rests on cells of the tables
-    and holds its values.
+    larger than the same count of that population. A count of a filtered population is the sum of the cells
+    of the cohort over the chosen levels, wherever the truth holds those cells. Every line of statistics
+    rests on cells of the tables and holds its values.
     """
     if not isinstance(truth, Truth):
         raise FormatError("not a truth")
@@ -126,6 +130,23 @@ def check(truth: Truth) -> None:
                 head, bar, terms = key.partition("|")
                 if head == name and counts.get(ancestor + bar + terms, value) < value:
                     raise ValueError(f"{key}: the count is larger than the same count of {ancestor}")
+    for name, population in truth.populations.items():
+        if not population.where:
+            continue
+        cohort = population.subset_of
+        choices = [
+            dict(zip(population.where, combination, strict=True))
+            for combination in itertools.product(*population.where.values())
+        ]
+        for key, value in counts.items():
+            head, terms = release._terms(key)
+            if head != name:
+                continue
+            cells = [release.key(cohort, **terms, **choice) for choice in choices]
+            if all(cell in counts for cell in cells) and sum(counts[cell] for cell in cells) != value:
+                raise ValueError(
+                    f"{key}: the count is not the sum of the cells of {cohort} that it is made of"
+                )
 
 
 # ----------------------------------------------------------------------------- levels
@@ -224,6 +245,7 @@ def tabulate(
     *,
     cohort: str,
     parts: Mapping[str, tuple[Any, ...]] | None = None,
+    filtered: Mapping[str, tuple[Any, ...]] | None = None,
     identifier: str = "record_id",
     unit: str = "patient",
     population: str = "all",
@@ -236,6 +258,12 @@ def tabulate(
     the cohort: each name maps to a label and one truth value per row, followed by the name of the population
     that the part is a part of when that is not the cohort. A part lists the levels of the cohort, so a level
     without a member shows as zero.
+
+    ``filtered`` declares filtered populations: each name maps to a label and to the chosen levels of one or
+    more columns of ``frame``. Such a population is the patients who have a chosen level of every one of
+    these columns, and the truth declares it as a part of the cohort with that definition. The levels of a
+    column are those that :func:`classify` gives, and at least one of them and not all are chosen. A table
+    of a filtered population does not classify by one of the columns that define it.
 
     ``frame`` must hold one row for each value of the column ``identifier``. A table with several rows for a
     patient is refused, and :func:`geniekit.aggregate.first_index_cancers` keeps one of them.
@@ -261,6 +289,48 @@ def tabulate(
         parent = population if len(spec) == 2 or spec[2] is None else spec[2]
         declared[name] = (spec[0], parent)
         members[name] = _members(frame, str(name), spec[1])
+    levels: dict[str, tuple[str, ...]] = {}
+    each: dict[str, np.ndarray] = {}
+
+    def classified(variable: Any) -> tuple[str, ...]:
+        if variable not in levels:
+            if not isinstance(variable, str) or variable not in frame.columns:
+                raise KeyError(variable)
+            levels[variable], texts = classify(frame[variable])
+            each[variable] = np.array(texts, dtype=object)
+        return levels[variable]
+
+    where: dict[str, dict[str, tuple[str, ...]]] = {}
+    for name, spec in (filtered or {}).items():
+        if name in declared:
+            raise ValueError(f"population {name} is declared twice")
+        if not isinstance(spec, tuple) or len(spec) != 2 or not isinstance(spec[1], Mapping) or not spec[1]:
+            raise ValueError(
+                f"population {name}: a label and the chosen levels of at least one variable are needed"
+            )
+        inside = np.ones(len(frame), dtype=bool)
+        where[name] = {}
+        for variable, wanted in spec[1].items():
+            listed = classified(variable)
+            wanted = [wanted] if isinstance(wanted, str) else list(wanted)
+            if (
+                not all(isinstance(level, str) for level in wanted)
+                or len(set(wanted)) != len(wanted)
+                or not set(wanted) <= set(listed)
+            ):
+                raise ValueError(
+                    f"population {name}, variable {variable}: the chosen levels must be levels of the "
+                    "variable, each once"
+                )
+            if not 0 < len(wanted) < len(listed):
+                raise ValueError(
+                    f"population {name}, variable {variable}: at least one level and not all of them are "
+                    "chosen"
+                )
+            where[name][variable] = tuple(level for level in listed if level in wanted)
+            inside &= np.array([level in wanted for level in each[variable]], dtype=bool)
+        declared[name] = (spec[0], population)
+        members[name] = inside
     for name, (_, parent) in declared.items():
         if parent is None:
             continue
@@ -272,8 +342,6 @@ def tabulate(
             )
     if not isinstance(tables, Mapping) or not tables:
         raise ValueError("at least one table is needed")
-    levels: dict[str, tuple[str, ...]] = {}
-    each: dict[str, np.ndarray] = {}
     variables: dict[str, dict[str, tuple[str, ...]]] = {name: {} for name in declared}
     for name, layout in tables.items():
         if not isinstance(layout, Table) or layout.counts:
@@ -283,14 +351,16 @@ def tabulate(
         for variable in (layout.rows, layout.columns):
             if variable is None:
                 continue
-            if variable not in levels:
-                if not isinstance(variable, str) or variable not in frame.columns:
-                    raise KeyError(variable)
-                levels[variable], texts = classify(frame[variable])
-                each[variable] = np.array(texts, dtype=object)
-            variables[layout.population].setdefault(variable, levels[variable])
+            if variable in where.get(layout.population, {}):
+                raise ValueError(
+                    f"table {name}: {variable} defines the population of the table and cannot classify it"
+                )
+            variables[layout.population].setdefault(variable, classified(variable))
+    for chosen in where.values():
+        for variable in chosen:
+            variables[population].setdefault(variable, levels[variable])
     populations = {
-        name: Population(part_label, variables[name], parent)
+        name: Population(part_label, variables[name], parent, where.get(name, {}))
         for name, (part_label, parent) in declared.items()
     }
     counted: dict[str, Table] = {}

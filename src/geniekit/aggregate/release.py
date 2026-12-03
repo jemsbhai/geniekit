@@ -11,6 +11,11 @@ count has a canonical key, made of its population and its variable=level terms i
 names: ``all``, ``all|sex=Female``, ``all|sex=Female&stage=IV``. Two tables that print the same margin
 therefore state the same count.
 
+A population that is a part of the cohort can declare by what it is defined. Its ``where`` names one or
+more variables of the cohort, each with the levels that were chosen, and the population is then the
+patients who have a chosen level of every one of these variables. A table of such a filtered population
+holds counts that are cells of the cohort, or sums of them, and the declaration lets a reader say which.
+
 A release that rounds can declare its margins as summed. Each margin is then the sum of the cells that are
 shown under it, and it is hidden when no cell under it is shown. Such a margin follows from the cells of
 its table, so it states nothing about the count in whose place it stands. The reader holds that count by
@@ -29,13 +34,16 @@ malformed. :func:`reader` turns one or more releases into a :class:`geniekit.agg
 derives every relation from the declarations. The cells of a classification sum to its margins, and the
 margins to the size of the population. For a population declared as a subset of another, the difference of
 every pair of corresponding counts is a count of its own, whether the two populations are printed in one
-release or in two. :func:`audit` solves and reports.
+release or in two. For a filtered population, each count is the sum of the cells of the cohort over the
+chosen levels, and every cell that this brings in is tied to its margins, one variable at a time, down to
+the size of the cohort. :func:`audit` solves and reports.
 """
 
 from __future__ import annotations
 
 import csv
 import io
+import itertools
 import json
 import os
 import re
@@ -93,19 +101,28 @@ class Population:
     Patients with no value for a variable form a level of their own, so the levels of a variable always
     cover the population. ``subset_of`` names the population that this one is a part of; the one population
     without it is the cohort.
+
+    ``where`` says by what a part of the cohort is defined, and it is empty when nothing is said. It maps
+    each filter variable, which is a variable of the cohort, to the levels that were chosen, in the order
+    in which the cohort lists them. The population is the patients who have a chosen level of every filter
+    variable. It takes at least one level of a variable and not all of them, and a filter variable does not
+    classify the population that it defines.
     """
 
     label: str
     variables: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     subset_of: str | None = None
+    where: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if isinstance(self.variables, Mapping):
-            fixed = {
-                name: levels if isinstance(levels, str) else tuple(levels)
-                for name, levels in self.variables.items()
-            }
-            object.__setattr__(self, "variables", fixed)
+        for name in ("variables", "where"):
+            held = getattr(self, name)
+            if isinstance(held, Mapping):
+                fixed = {
+                    variable: levels if isinstance(levels, str) else tuple(levels)
+                    for variable, levels in held.items()
+                }
+                object.__setattr__(self, name, fixed)
 
 
 @dataclass(frozen=True)
@@ -196,6 +213,12 @@ def key(population: str, /, **terms: str) -> str:
     if not terms:
         return population
     return population + "|" + "&".join(f"{name}={terms[name]}" for name in sorted(terms))
+
+
+def _terms(count: str) -> tuple[str, dict[str, str]]:
+    """The population of a key, and its variable=level terms."""
+    head, _, rest = count.partition("|")
+    return head, dict(term.split("=", 1) for term in rest.split("&")) if rest else {}
 
 
 def _grid(populations: Mapping[str, Population], table: Table) -> list[list[str]]:
@@ -352,6 +375,39 @@ def _check_populations(populations: Any) -> None:
                     above is None or above == levels,
                     f"variable {variable}: populations {name} and {ancestor} list different levels",
                 )
+    for name, population in populations.items():
+        _check_where(populations, roots[0], name, population)
+
+
+def _check_where(
+    populations: Mapping[str, Population], cohort: str, name: str, population: Population
+) -> None:
+    """The definition of a filtered population: chosen levels of variables of the cohort."""
+    where = population.where
+    _need(
+        isinstance(where, dict),
+        f"population {name}: where must be a mapping from a variable to its chosen levels",
+    )
+    if not where:
+        return
+    _need(
+        population.subset_of == cohort,
+        f"population {name}: a population that is defined by where is a part of the cohort itself",
+    )
+    for variable, chosen in where.items():
+        levels = populations[cohort].variables.get(variable) if isinstance(variable, str) else None
+        _need(levels is not None, f"population {name}, where: {variable!r} is not a variable of the cohort")
+        _need(
+            variable not in population.variables,
+            f"population {name}: {variable} defines the population and cannot classify it",
+        )
+        _need(
+            isinstance(chosen, tuple)
+            and 0 < len(chosen) < len(levels)
+            and chosen == tuple(level for level in levels if level in chosen),
+            f"population {name}, where, variable {variable}: the chosen levels must be levels of the "
+            "cohort, each once and in its order, at least one and not all of them",
+        )
 
 
 def _check_layout(populations: Mapping[str, Population], name: Any, table: Any) -> None:
@@ -497,6 +553,8 @@ def _log(release: Release) -> dict[str, object]:
         entry: dict[str, object] = {"label": population.label}
         if population.subset_of is not None:
             entry["subset_of"] = population.subset_of
+        if population.where:
+            entry["where"] = {variable: list(levels) for variable, levels in population.where.items()}
         entry["variables"] = {variable: list(levels) for variable, levels in population.variables.items()}
         populations[name] = entry
     tables: dict[str, object] = {}
@@ -743,14 +801,26 @@ def read(folder: str | os.PathLike[str]) -> Release:
     declared = log["populations"]
     _need(isinstance(declared, dict), "release.json, populations: an object with named fields is expected")
     for name, value in declared.items():
-        entry = _fields(value, ("label", "variables"), ("subset_of",), f"release.json, population {name}")
+        optional = ("subset_of", "where")
+        entry = _fields(value, ("label", "variables"), optional, f"release.json, population {name}")
         variables = entry["variables"]
         _need(
             isinstance(variables, dict) and all(isinstance(levels, list) for levels in variables.values()),
             f"release.json, population {name}: each variable needs its list of levels",
         )
         _need(entry.get("subset_of", "") is not None, f"release.json, population {name}: subset_of is empty")
-        populations[name] = Population(entry["label"], variables, entry.get("subset_of"))
+        where = entry.get("where", {})
+        _need(
+            "where" not in entry
+            or (
+                isinstance(where, dict)
+                and where
+                and all(isinstance(levels, list) for levels in where.values())
+            ),
+            f"release.json, population {name}: where is left out, or it names at least one variable with "
+            "the list of its chosen levels",
+        )
+        populations[name] = Population(entry["label"], variables, entry.get("subset_of"), where)
     _check_populations(populations)
     layouts = log["tables"]
     _need(isinstance(layouts, dict) and layouts, "release.json, tables: at least one table is expected")
@@ -810,7 +880,9 @@ def _together(releases: Sequence[Release]) -> dict[str, Population]:
                 merged[name] = population
                 continue
             _need(
-                known.label == population.label and known.subset_of == population.subset_of,
+                known.label == population.label
+                and known.subset_of == population.subset_of
+                and known.where == population.where,
                 f"population {name} is declared differently in two releases",
             )
             for variable, levels in population.variables.items():
@@ -819,7 +891,7 @@ def _together(releases: Sequence[Release]) -> dict[str, Population]:
                     f"population {name}, variable {variable}: two releases list different levels",
                 )
             merged[name] = Population(
-                known.label, {**known.variables, **population.variables}, known.subset_of
+                known.label, {**known.variables, **population.variables}, known.subset_of, known.where
             )
     _check_populations(merged)
     return merged
@@ -852,6 +924,58 @@ def _sums(grid: list[list[str]]) -> list[tuple[str, tuple[str, ...]]]:
     return sums
 
 
+def _tie(
+    out: Reader,
+    sums: dict[tuple[str, tuple[str, ...]], None],
+    populations: Mapping[str, Population],
+    cohort: str,
+    name: str,
+) -> None:
+    """State the counts of a filtered population as sums of cells of the cohort, and tie those cells.
+
+    Each count of the population is the sum of the cells of the cohort over the chosen levels, with one
+    cell for each combination of levels when several variables filter. For every count that this brings
+    in, and for each variable of which the count holds a level, the sum over all levels of that variable is
+    the count without the variable. That is applied to the counts that it brings in as well, until none is
+    new, so the cells of the cohort over the variables in play are tied to all their margins, down to the
+    size of the cohort. A count that is brought in is declared like any other, and so it is judged.
+    """
+    population = populations[name]
+    levels = {**population.variables, **populations[cohort].variables}
+    known = set(out.keys)
+    waiting: list[dict[str, str]] = []
+    queued: set[str] = set()
+
+    def cell(terms: dict[str, str]) -> str:
+        count = key(cohort, **terms)
+        if count not in known:
+            out.count(count)
+            known.add(count)
+        if count not in queued:
+            queued.add(count)
+            waiting.append(terms)
+        return count
+
+    def state(total: str, parts: tuple[str, ...]) -> None:
+        if (total, parts) not in sums:
+            sums[total, parts] = None
+            out.total(total, parts)
+
+    chosen = [
+        dict(zip(population.where, combination, strict=True))
+        for combination in itertools.product(*population.where.values())
+    ]
+    for count in out.keys:
+        head, terms = _terms(count)
+        if head == name:
+            state(count, tuple(cell({**terms, **choice}) for choice in chosen))
+    while waiting:
+        terms = waiting.pop()
+        for variable in terms:
+            rest = {other: level for other, level in terms.items() if other != variable}
+            state(cell(rest), tuple(cell({**rest, variable: level}) for level in levels[variable]))
+
+
 def reader(*releases: Release, cohort_size: int | None = None) -> Reader:
     """What a reader who holds these releases knows, as a :class:`geniekit.aggregate.audit.Reader`.
 
@@ -859,6 +983,12 @@ def reader(*releases: Release, cohort_size: int | None = None) -> Reader:
     population that is not declared as a subset of another. A summed margin states no count: it follows
     from the cells of its table, and the reader takes nothing more from it. The reader takes nothing from
     files of statistics either: what a median or an estimate tells about a count is outside it.
+
+    For a population that declares by what it is defined, the reader states each of its counts as a sum of
+    cells of the cohort and ties those cells to their margins, one variable at a time. A table of all
+    patients and a table of some of them are thereby held together through the counts that they share.
+    The reader sums over one variable at a time, and it does not require that one joint table of all
+    variables of the cohort exists.
     """
     if not releases:
         raise ValueError("at least one release is needed")
@@ -893,6 +1023,10 @@ def reader(*releases: Release, cohort_size: int | None = None) -> Reader:
                 head, bar, terms = count.partition("|")
                 if head == name and ancestor + bar + terms in known:
                     out.difference(f"{ancestor}-{count}", ancestor + bar + terms, count)
+    cohort = next(name for name, population in populations.items() if population.subset_of is None)
+    for name, population in populations.items():
+        if population.where:
+            _tie(out, sums, populations, cohort, name)
     return out
 
 
