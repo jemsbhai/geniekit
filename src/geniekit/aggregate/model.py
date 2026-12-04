@@ -9,8 +9,10 @@ part is given by its members, or it is a filtered population: the patients who h
 or more variables, which the truth then declares as the release format has it.
 :func:`classify` says what the levels of a variable are: the values as text, in ascending order, with the
 patients who have no value in a level of their own. :func:`routine` lists the routine tables of a table of
-patients by a fixed rule, and :func:`smallest` names the level with the fewest patients. :func:`check`
-refuses a truth whose counts do not add up.
+patients by a fixed rule, and :func:`smallest` names the level with the fewest patients. :func:`request`
+counts the one table that a request names, of the cohort or of a filtered population that is named from
+its definition, and it refuses a request that would bring in more cells of the cohort than its caller
+allows. :func:`check` refuses a truth whose counts do not add up.
 
 The populations and tables are those of the release format, so a truth and the release made from it share
 their declarations and the keys of their counts. A truth can also hold statistics that are not functions
@@ -20,7 +22,10 @@ release: nothing in the package writes one, and what is printed of one holds no 
 
 from __future__ import annotations
 
+import hashlib
 import itertools
+import json
+import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from numbers import Integral, Real
@@ -37,9 +42,11 @@ __all__ = [
     "MISSING",
     "MOST",
     "STRATIFIERS",
+    "LimitError",
     "Truth",
     "check",
     "classify",
+    "request",
     "routine",
     "smallest",
     "tabulate",
@@ -49,6 +56,9 @@ MISSING = "Missing"
 STRATIFIERS = ("sex", "stage_dx", "institution", "liver_mets", "race_ethnicity")
 LEFT_OUT = ("cohort", "record_id", "ca_seq", "mets_liver")
 MOST = 12
+
+_FILTERED = "filtered_"
+_DIGITS = 12
 
 
 # ----------------------------------------------------------------------------- the truth
@@ -239,6 +249,39 @@ def _members(frame: pd.DataFrame, name: str, mask: Any) -> np.ndarray:
     return np.array(values, dtype=bool)
 
 
+def _one_row_each(frame: pd.DataFrame, identifier: str, unit: str) -> None:
+    """Raise an error unless a table holds at least one row, and one row for each value of its identifier."""
+    if identifier not in frame.columns:
+        raise KeyError(identifier)
+    if len(frame) == 0:
+        raise ValueError("the table has no row, so there is nothing to count")
+    if frame[identifier].isna().any():
+        raise ValueError(f"{identifier}: a row names no {unit}")
+    if frame[identifier].duplicated().any():
+        raise ValueError(
+            f"the table holds several rows for a {unit}, and the true tables need one row per {unit}; "
+            "geniekit.aggregate.first_index_cancers keeps one row per patient"
+        )
+
+
+def _chosen(what: str, wanted: Any, listed: tuple[str, ...]) -> tuple[str, ...]:
+    """The chosen levels of a filter variable, in the order in which the variable lists its levels.
+
+    ``wanted`` holds the levels in any order, and one level may be given as a text. At least one level of
+    the variable and not all of them are chosen, each once. ``what`` starts the message of an error.
+    """
+    wanted = [wanted] if isinstance(wanted, str) else list(wanted)
+    if (
+        not all(isinstance(level, str) for level in wanted)
+        or len(set(wanted)) != len(wanted)
+        or not set(wanted) <= set(listed)
+    ):
+        raise ValueError(f"{what}: the chosen levels must be levels of the variable, each once")
+    if not 0 < len(wanted) < len(listed):
+        raise ValueError(f"{what}: at least one level and not all of them are chosen")
+    return tuple(level for level in listed if level in wanted)
+
+
 def tabulate(
     frame: pd.DataFrame,
     tables: Mapping[str, Table],
@@ -268,17 +311,7 @@ def tabulate(
     ``frame`` must hold one row for each value of the column ``identifier``. A table with several rows for a
     patient is refused, and :func:`geniekit.aggregate.first_index_cancers` keeps one of them.
     """
-    if identifier not in frame.columns:
-        raise KeyError(identifier)
-    if len(frame) == 0:
-        raise ValueError("the table has no row, so there is nothing to count")
-    if frame[identifier].isna().any():
-        raise ValueError(f"{identifier}: a row names no {unit}")
-    if frame[identifier].duplicated().any():
-        raise ValueError(
-            f"the table holds several rows for a {unit}, and the true tables need one row per {unit}; "
-            "geniekit.aggregate.first_index_cancers keeps one row per patient"
-        )
+    _one_row_each(frame, identifier, unit)
     members = {population: np.ones(len(frame), dtype=bool)}
     declared: dict[str, tuple[Any, str | None]] = {population: (label, None)}
     for name, spec in (parts or {}).items():
@@ -312,23 +345,9 @@ def tabulate(
         where[name] = {}
         for variable, wanted in spec[1].items():
             listed = classified(variable)
-            wanted = [wanted] if isinstance(wanted, str) else list(wanted)
-            if (
-                not all(isinstance(level, str) for level in wanted)
-                or len(set(wanted)) != len(wanted)
-                or not set(wanted) <= set(listed)
-            ):
-                raise ValueError(
-                    f"population {name}, variable {variable}: the chosen levels must be levels of the "
-                    "variable, each once"
-                )
-            if not 0 < len(wanted) < len(listed):
-                raise ValueError(
-                    f"population {name}, variable {variable}: at least one level and not all of them are "
-                    "chosen"
-                )
-            where[name][variable] = tuple(level for level in listed if level in wanted)
-            inside &= np.array([level in wanted for level in each[variable]], dtype=bool)
+            chosen = _chosen(f"population {name}, variable {variable}", wanted, listed)
+            where[name][variable] = chosen
+            inside &= np.array([level in chosen for level in each[variable]], dtype=bool)
         declared[name] = (spec[0], population)
         members[name] = inside
     for name, (_, parent) in declared.items():
@@ -402,6 +421,28 @@ def _few(column: pd.Series, most: int) -> bool:
     return True
 
 
+def _row_variables(frame: pd.DataFrame, without: Iterable[str], most: int) -> list[str]:
+    """The row variables of a table of patients, in the order of its columns.
+
+    A row variable is a column that takes at most ``most`` values and has at least two levels, other than the
+    columns named in ``without``. The routine tables and the table of a request both go by this one rule.
+    """
+    left_out = set(without)
+    rows: list[str] = []
+    for name in frame.columns:
+        if name in left_out or not _few(frame[name], most):
+            continue
+        if len(classify(frame[name])[0]) < 2:
+            continue
+        if not isinstance(name, str) or not release._VARIABLE.match(name):
+            raise ValueError(
+                f"column {name!r} is a row variable by the rule, and its name is not one of letters, digits "
+                "and the character _ that starts with a letter"
+            )
+        rows.append(name)
+    return rows
+
+
 def routine(
     frame: pd.DataFrame,
     *,
@@ -422,19 +463,7 @@ def routine(
     The one-way tables come first, in the order of the columns. A table is named after its variables, in
     lower case.
     """
-    left_out = set(without)
-    rows: list[str] = []
-    for name in frame.columns:
-        if name in left_out or not _few(frame[name], most):
-            continue
-        if len(classify(frame[name])[0]) < 2:
-            continue
-        if not isinstance(name, str) or not release._VARIABLE.match(name):
-            raise ValueError(
-                f"column {name!r} is a row variable by the rule, and its name is not one of letters, digits "
-                "and the character _ that starts with a letter"
-            )
-        rows.append(name)
+    rows = _row_variables(frame, without, most)
     used = [name for name in stratifiers if name in rows]
     layouts: dict[str, Table] = {}
 
@@ -454,3 +483,121 @@ def routine(
             made.add(pair)
             add(f"{row}_by_{column}".lower(), Table(population, row, column))
     return layouts
+
+
+# ----------------------------------------------------------------------------- the table of a request
+class LimitError(ValueError):
+    """Raised for a request that would bring in more cells of the cohort than its limit allows.
+
+    ``cells`` is the number of cells that the request would bring in, and ``limit`` is the limit that its
+    caller gave. The message names the limit and not the number of cells.
+    """
+
+    def __init__(self, cells: int, limit: int) -> None:
+        super().__init__(f"the request brings in more cells of the cohort than the limit of {limit} allows")
+        self.cells = cells
+        self.limit = limit
+
+
+def _named(where: Mapping[str, tuple[str, ...]]) -> tuple[str, str]:
+    """The name and the label of a filtered population, both from its definition alone.
+
+    The definition is written as JSON: the filter variables in the order of their names, each with its chosen
+    levels in the order in which the cohort lists them, without spaces. The name is a fixed prefix and the
+    first digits of the SHA-256 of that text in UTF-8. The label names each variable with its chosen levels.
+    """
+    text = json.dumps(
+        {variable: list(levels) for variable, levels in where.items()},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    name = _FILTERED + hashlib.sha256(text.encode("utf-8")).hexdigest()[:_DIGITS]
+    label = "; ".join(f"{variable}: {', '.join(where[variable])}" for variable in sorted(where))
+    return name, label
+
+
+def request(
+    frame: pd.DataFrame,
+    rows: str,
+    columns: str | None = None,
+    *,
+    limit: int,
+    cohort: str,
+    filters: Mapping[str, Any] | None = None,
+    without: Iterable[str] = LEFT_OUT,
+    most: int = MOST,
+    identifier: str = "record_id",
+    unit: str = "patient",
+    population: str = "all",
+    label: str = "All patients",
+) -> Truth:
+    """Count the one table that a request names, from a table with one row per patient.
+
+    ``rows`` names the variable of a one-way table, and ``rows`` and ``columns`` name the two variables of a
+    two-way table. ``filters`` maps each filter variable to its chosen levels, as :func:`tabulate` takes
+    them: in any order, one level as a text, at least one level of the variable and not all of them. Every
+    variable that a request names has to be a row variable of ``frame`` by the rule of :func:`routine`, with
+    the same ``without`` and ``most``, and a filter variable cannot classify the table.
+
+    ``limit`` has no default. A request brings in the cells of the cohort over its table variables and its
+    filter variables, and their number is the product of the numbers of levels of these variables, the level
+    of the rows without a value included. A request that would bring in more than ``limit`` cells raises
+    :class:`LimitError`, before anything is counted.
+
+    The table gets the name that :func:`routine` gives a table of its variables. Without filters it is a
+    table of the cohort. With filters it is a table of a filtered population, and the name and the label of
+    that population follow from its definition alone: the name is ``filtered_`` and the first 12 hexadecimal
+    digits of the SHA-256 of the definition, which is written as JSON with the filter variables in the order
+    of their names, each with its chosen levels in the order in which the cohort lists them, without spaces
+    and in UTF-8. Two requests with the same filters therefore declare the same population.
+
+    The result is a truth that holds this one table, counted as :func:`tabulate` counts it. A release policy,
+    or :func:`geniekit.aggregate.ledger.add`, makes its release.
+    """
+    if isinstance(limit, bool | np.bool_) or not isinstance(limit, Integral):
+        raise TypeError("limit must be a whole number, and a request has no default for it")
+    if limit < 1:
+        raise ValueError("limit must be at least 1")
+    if filters is not None and not isinstance(filters, Mapping):
+        raise ValueError("filters must map each filter variable to its chosen levels")
+    wanted = dict(filters or {})
+    table = [rows] if columns is None else [rows, columns]
+    _one_row_each(frame, identifier, unit)
+    for variable in (*table, *wanted):
+        if not isinstance(variable, str) or variable not in frame.columns:
+            raise KeyError(variable)
+    if len(set(table)) != len(table):
+        raise ValueError("a request names one variable for its table, or two different ones")
+    allowed = _row_variables(frame, without, most)
+    named = [*table, *sorted(wanted)]
+    for variable in named:
+        if variable not in allowed:
+            raise ValueError(f"{variable} is not a row variable of the table, so a request cannot name it")
+    for variable in table:
+        if variable in wanted:
+            raise ValueError(
+                f"{variable} defines the population of the request and cannot classify its table"
+            )
+    levels = {variable: classify(frame[variable])[0] for variable in named}
+    where = {
+        variable: _chosen(f"filter variable {variable}", wanted[variable], levels[variable])
+        for variable in sorted(wanted)
+    }
+    cells = math.prod(len(levels[variable]) for variable in named)
+    if cells > limit:
+        raise LimitError(cells, int(limit))
+    name = "_by_".join(table).lower()
+    counted = {
+        "cohort": cohort,
+        "identifier": identifier,
+        "unit": unit,
+        "population": population,
+        "label": label,
+    }
+    if not where:
+        return tabulate(frame, {name: Table(population, rows, columns)}, **counted)
+    part, part_label = _named(where)
+    return tabulate(
+        frame, {name: Table(part, rows, columns)}, filtered={part: (part_label, where)}, **counted
+    )
