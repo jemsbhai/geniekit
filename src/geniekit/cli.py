@@ -2,6 +2,8 @@
 
 Commands: ``releases``, ``dictionary``, ``access``, ``download``, ``inspect``,
 ``crosswalk``, ``harmonize``. ``lot``, ``aggregate`` and ``audit`` are added with their modules.
+``mcp`` starts the server of :mod:`geniekit.server`, which needs the extra ``mcp`` and is imported
+by that command alone.
 """
 
 from __future__ import annotations
@@ -281,6 +283,21 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return report.exit_code
 
 
+def cmd_mcp(args: argparse.Namespace) -> int:
+    from importlib.util import find_spec
+
+    if find_spec("mcp") is None:
+        print(
+            "error: the server speaks the Model Context Protocol through its Python SDK, which is not "
+            "installed; install it with: pip install geniekit[mcp]",
+            file=sys.stderr,
+        )
+        return 2
+    from .server import app, settings
+
+    return app.run(settings.Settings())
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="geniekit", description=__doc__.splitlines()[0])
     p.add_argument("--version", action="version", version=f"geniekit {__version__}")
@@ -404,6 +421,14 @@ def build_parser() -> argparse.ArgumentParser:
     pau.add_argument("--k", type=int, help="threshold of the audit (default: the one the release declares)")
     pau.add_argument("--cohort-size", type=int, help="the published number of patients in the cohort")
     pau.set_defaults(func=cmd_audit)
+
+    pm = sub.add_parser(
+        "mcp",
+        help="serve the package over the Model Context Protocol (needs the extra mcp)",
+        description="Serve the package over the Model Context Protocol on standard input and output. "
+        "A client starts this command as a subprocess; it ends when the client closes its input.",
+    )
+    pm.set_defaults(func=cmd_mcp)
     return p
 
 
