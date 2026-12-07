@@ -5,7 +5,7 @@ protocol. ``geniekit mcp`` starts it. The command line imports this package for 
 that everything else works without the SDK.
 
 Modules: ``settings`` (what an operator sets), ``app`` (the server object and how it is served) and
-``metadata`` (tools on the metadata that the package ships).
+``metadata`` (tools and resources on the metadata that the package ships).
 """
 
 from .app import build, run

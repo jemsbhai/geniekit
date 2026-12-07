@@ -22,7 +22,11 @@ NAME = "geniekit"
 INSTRUCTIONS = (
     "This server belongs to the Python package geniekit for the six public AACR Project GENIE BPC cohorts "
     "(NSCLC, CRC, BrCa, PANC, Prostate, BLADDER). Its tools answer from the metadata that the package "
-    "ships, and no cohort is read for them. list_public_releases lists the public releases."
+    "ships, and no cohort is read for them. list_public_releases lists the public releases. "
+    "lookup_variable shows how each cohort declares a variable, and list_variable_differences lists the "
+    "variables that the cohorts do not declare alike. list_crosswalk_rules lists the rules by which the "
+    "package harmonizes the cohorts. The same metadata can be read as resources: geniekit://registry, "
+    "geniekit://dictionary and geniekit://crosswalk."
 )
 
 
