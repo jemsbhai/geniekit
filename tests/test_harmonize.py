@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import warnings
 from pathlib import Path
 
@@ -89,6 +90,24 @@ rules:
     assert any("does not declare cancer.nope" in p for p in problems)
     assert any("has no level(s) ['Alien']" in p for p in problems)
     assert any("not declared by any other cohort" in p for p in problems)
+
+
+def test_no_basis_tells_a_number_of_patients(cw):
+    # a basis explains a rule from the guides and the synopses, and tells no number of patients of a release
+    counted = re.compile(r"(?i)(?<![-\w/.#])(?<!generation )\d+\s+(?:\w+\s+){0,2}patients?\b")
+    # made-up sentences: the first four tell a number of patients, the others do not
+    for text in ("12 patients", "12 CRC patients", "12 of the patients", "(12 NSCLC and 34 CRC patients)"):
+        assert counted.search(text), text
+    for text in (
+        "stage IV patients",
+        "a generation-1 patient",
+        "generation 2 populates every patient",
+        "codes 1, 2, 3 and missing",
+        # the published size of a cohort is not such a number
+        "every released value (NSCLC 1846/1846, CRC 1485/1485)",
+    ):
+        assert not counted.search(text), text
+    assert [rule.id for rule in cw.rules if counted.search(rule.basis)] == []
 
 
 # --------------------------------------------------------------------- harmonize

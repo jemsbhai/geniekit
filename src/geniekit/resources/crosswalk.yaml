@@ -357,8 +357,8 @@ rules:
       codes give AAAPI, Other and American Indian give Other, Unknown gives
       Unknown), and for White and Black patients the ethnicity code decides,
       where every origin other than "Non-Spanish; non-Hispanic" gives
-      Hispanic/Latinx. That includes "Unknown whether Spanish or not" (47 NSCLC
-      and 17 CRC patients), which is the caveat. geniekit applies the same rule
+      Hispanic/Latinx. That includes "Unknown whether Spanish or not", which
+      is the caveat. geniekit applies the same rule
       to every cohort over the collapsed codes so that the six cohorts share
       one definition; the released generation-1 value is kept in
       race_ethnicity_released and the report states the agreement. Setting
