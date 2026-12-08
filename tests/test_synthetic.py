@@ -213,3 +213,38 @@ def test_round_trip_through_loader_matches_dictionary(tmp_path):
     assert back.cohort == "BLADDER" and back.version == "v1.0-public"
     assert back.validation["columns"].get("patient") is None
     assert set(back.names) == set(data.names)
+
+
+def test_the_name_of_a_synthetic_cohort_states_the_arguments_of_generate():
+    import inspect
+
+    # the cohort, the number of patients and the seed, in the order in which generate takes them
+    assert list(inspect.signature(synthetic.generate).parameters)[:3] == ["cohort", "n_patients", "seed"]
+    assert synthetic.parse_name("synthetic_CRC_200_3") == ("CRC", 200, 3)
+    assert synthetic.parse_name("synthetic_BrCa_1_0") == ("BrCa", 1, 0)
+    for cohort in releases.COHORTS:
+        assert synthetic.parse_name(f"synthetic_{cohort}_40_7") == (cohort, 40, 7)
+    # a name that does not start as one is not the name of a synthetic cohort
+    for name in ("CRC_v2.0-public", "CRC", "", "a_synthetic_CRC_200_3", "synthetic", None, 7):
+        assert synthetic.parse_name(name) is None
+    # a cohort has one name: the prefix in lower case, the cohort as the registry writes it, at least one
+    # patient, and no leading zero in either number
+    for name in (
+        "synthetic_crc_200_3",
+        "synthetic_colorectal_200_3",
+        "synthetic_LUNG_200_3",
+        "synthetic_CRC_0200_3",
+        "synthetic_CRC_200_03",
+        "synthetic_CRC_0_3",
+        "synthetic_CRC_200",
+        "synthetic_CRC_200_3_1",
+        "synthetic_CRC_200_-3",
+        "synthetic_CRC_2e2_3",
+        "synthetic_CRC_200_3 ",
+        "synthetic_CRC_200_3\n",
+        "synthetic_",
+        "Synthetic_CRC_200_3",
+        "SYNTHETIC_CRC_200_3",
+    ):
+        with pytest.raises(ValueError, match="synthetic_<COHORT>_<patients>_<seed>"):
+            synthetic.parse_name(name)

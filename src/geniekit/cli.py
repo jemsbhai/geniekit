@@ -2,6 +2,7 @@
 
 Commands: ``releases``, ``dictionary``, ``access``, ``download``, ``inspect``,
 ``crosswalk``, ``harmonize``. ``lot``, ``aggregate`` and ``audit`` are added with their modules.
+``ledger`` makes the ledger of a cohort and takes a release that was made beforehand into it.
 ``mcp`` starts the server of :mod:`geniekit.server`, which needs the extra ``mcp`` and is imported
 by that command alone.
 """
@@ -9,14 +10,19 @@ by that command alone.
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from collections.abc import Sequence
 
 import pandas as pd
 
-from . import aggregate, dictionary, harmonize, io, lot, releases
+from . import aggregate, dictionary, harmonize, io, lot, releases, synthetic
 from ._version import __version__
+from .aggregate import ledger
 from .aggregate import release as audit_release
+
+# the name of a cohort as the name of its ledger folder
+_COHORT_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?\Z")
 
 
 def _print_frame(frame: pd.DataFrame, max_rows: int | None = None) -> None:
@@ -283,6 +289,82 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return report.exit_code
 
 
+def _published_size(name: str) -> tuple[int, str] | None:
+    """The number of patients that the name of a cohort settles, and what settles it; None for neither.
+
+    A synthetic cohort states its number of patients in its name, and the registry of the package publishes
+    the number of every public release, which is named as ``geniekit download`` names its folder. A name
+    that is one of these in another case of its letters raises a ValueError.
+    """
+    made = synthetic.parse_name(name)
+    if made is not None:
+        return made[1], "from the name of the synthetic cohort"
+    for known in releases.list_releases():
+        folder = f"{known.cohort}_{known.version}"
+        if name == folder:
+            return known.n_patients, "from the registry of the package"
+        if name.lower() == folder.lower():
+            raise ValueError(
+                f"{name} differs from the public release {folder} only in the case of its letters; name "
+                "the cohort as the registry does"
+            )
+    return None
+
+
+def cmd_ledger(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    name = args.cohort
+    if _COHORT_NAME.match(name) is None:
+        print(
+            "error: the name of a cohort is also the name of its ledger folder: letters, digits and the "
+            "characters _ . - are taken, with a letter or a digit at both ends",
+            file=sys.stderr,
+        )
+        return 2
+    folder = Path(args.ledgers) / name
+    if args.ledger_command == "make":
+        try:
+            known = _published_size(name)
+            if known is None and args.cohort_size is None:
+                raise ValueError(
+                    f"{name} is neither a synthetic cohort nor a public release of the registry, so its "
+                    "number of patients has to be given with --cohort-size"
+                )
+            if known is not None and args.cohort_size is not None:
+                raise ValueError(
+                    "--cohort-size is for a cohort whose number of patients neither its name nor the "
+                    f"registry gives; {name} has {known[0]}, {known[1]}"
+                )
+            size, source = (args.cohort_size, "as given") if known is None else known
+            ledger.make(folder, cohort=name, k=args.k, cohort_size=size)
+            made = ledger.read(folder)
+        except (ValueError, TypeError, OSError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(f"ledger made: {folder}")
+        print(
+            f"cohort {made.cohort}, unit {made.unit}, threshold k = {made.k}, "
+            f"published cohort size {made.cohort_size} ({source})"
+        )
+        return 0
+    try:
+        answer = ledger.admit(folder, args.release, time_limit=args.time_limit, within=args.within)
+    except audit_release.FormatError as exc:
+        print(f"malformed: {exc}", file=sys.stderr)
+        return 2
+    except (ValueError, TypeError, ImportError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(f"verdict: {answer.verdict}")
+    if answer.number is None:
+        print("the release was not entered, and the ledger is as it was")
+        return 1 if answer.verdict == "fail" else 2
+    entered = folder / ledger.RELEASES / f"{answer.number:06d}"
+    print(f"entered as release {answer.number} of the ledger of {name}: {entered}")
+    return 0
+
+
 def cmd_mcp(args: argparse.Namespace) -> int:
     from importlib.util import find_spec
 
@@ -421,6 +503,64 @@ def build_parser() -> argparse.ArgumentParser:
     pau.add_argument("--k", type=int, help="threshold of the audit (default: the one the release declares)")
     pau.add_argument("--cohort-size", type=int, help="the published number of patients in the cohort")
     pau.set_defaults(func=cmd_audit)
+
+    pg = sub.add_parser(
+        "ledger",
+        help="make the ledger of a cohort, or take a release that was made beforehand into it",
+        description="The ledger of a cohort holds every release that was given out for it, and a release "
+        "enters it only when the audit of all of them, held together, passes. The ledgers lie in one folder, "
+        "each in a subfolder that is named as its cohort.",
+    )
+    gsub = pg.add_subparsers(dest="ledger_command", required=True)
+    gm = gsub.add_parser(
+        "make",
+        help="make the ledger of a cohort and fix its threshold and its number of patients",
+        description="Make the ledger of a cohort in the subfolder of its name, which does not exist yet or "
+        "is empty. The threshold and the number of patients are fixed here, and a ledger offers no way to "
+        "change them. A cohort named synthetic_<COHORT>_<patients>_<seed> has the number of patients of its "
+        "name. A cohort named as the folder of a public release, <COHORT>_<version>, has the number that "
+        "the registry of the package publishes. Any other cohort needs --cohort-size.",
+    )
+    ga = gsub.add_parser(
+        "admit",
+        help="audit a release folder together with the ledger of its cohort, and enter it if that passes",
+        description="Audit a release folder that was made beforehand together with every release of the "
+        "ledger, at the threshold of the ledger and with its number of patients, and enter it as it is "
+        "when that audit passes. The verdict is printed, and nothing else of the audit. The exit code is 0 "
+        "for a release that was entered, 1 when the audit fails, and 2 when the audit is not settled or "
+        "the command cannot run.",
+    )
+    for part in (gm, ga):
+        part.add_argument(
+            "--ledgers",
+            required=True,
+            metavar="FOLDER",
+            help="the folder of the ledgers, which holds one subfolder for each cohort",
+        )
+        part.add_argument(
+            "--cohort",
+            required=True,
+            metavar="NAME",
+            help="the name of the cohort, which is also the name of its ledger folder",
+        )
+    gm.add_argument(
+        "--k", type=int, required=True, help="the threshold at which everything in the ledger is audited"
+    )
+    gm.add_argument(
+        "--cohort-size",
+        type=int,
+        help="the published number of patients, for a cohort that is neither synthetic nor a public release",
+    )
+    ga.add_argument("release", metavar="folder", help="the release folder that is taken into the ledger")
+    ga.add_argument(
+        "--time-limit", type=float, default=10.0, help="seconds for one question of the audit (default: 10)"
+    )
+    ga.add_argument(
+        "--within",
+        type=float,
+        help="seconds for the whole step, the wait for the lock of the ledger included (default: no limit)",
+    )
+    pg.set_defaults(func=cmd_ledger)
 
     pm = sub.add_parser(
         "mcp",

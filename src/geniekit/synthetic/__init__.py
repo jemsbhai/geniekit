@@ -9,7 +9,7 @@ The data are invented. See :mod:`geniekit.synthetic.generate` for what is and
 is not coherent, and never present summaries of synthetic cohorts as findings.
 """
 
-from .generate import generate, generate_all
+from .generate import generate, generate_all, parse_name
 from .spec import COHORT_SPECS, CohortSpec
 
-__all__ = ["COHORT_SPECS", "CohortSpec", "generate", "generate_all"]
+__all__ = ["COHORT_SPECS", "CohortSpec", "generate", "generate_all", "parse_name"]

@@ -37,13 +37,17 @@ from ..io.cohort import CLINICAL_TABLES, CohortData
 from ..releases import COHORTS, get_release, normalize_cohort
 from .spec import COHORT_SPECS, CohortSpec
 
-__all__ = ["generate", "generate_all"]
+__all__ = ["generate", "generate_all", "parse_name"]
 
 MONTH_DAYS = 30.4
 YEAR_DAYS = 365.25
 
 _CODE_RE = re.compile(r"^\s*([^\s=]{1,12})\s*=\s*\S")
 _RANGE_RE = re.compile(r"^\s*(-?\d+)\s*-\s*(-?\d+)\s*$")
+
+# the name of a synthetic cohort: the cohort, the number of patients and the seed
+_NAME_PREFIX = "synthetic_"
+_NAME_RE = re.compile(r"synthetic_([A-Za-z]+)_([1-9][0-9]*)_(0|[1-9][0-9]*)\Z")
 
 # canonical metastasis site -> (generation 1 suffix, generation 2 suffix)
 _MET_SITES: dict[str, tuple[str, str]] = {
@@ -1292,3 +1296,30 @@ def generate_all(n_patients: int = 100, seed: int = 0, genomic: bool = True) -> 
     return {
         c: generate(c, n_patients=n_patients, seed=seed + i, genomic=genomic) for i, c in enumerate(COHORTS)
     }
+
+
+def parse_name(name: str) -> tuple[str, int, int] | None:
+    """Read a cohort name of the form ``synthetic_<COHORT>_<patients>_<seed>``.
+
+    Such a name states the arguments from which :func:`generate` makes a
+    synthetic cohort, so the cohort can be made again from its name alone:
+    ``synthetic_CRC_200_3`` names ``generate("CRC", n_patients=200, seed=3)``.
+
+    Returns ``(cohort, n_patients, seed)``, or ``None`` for a name that does
+    not start with ``synthetic_``, whatever the case of these letters. A
+    cohort has one such name: the prefix is in lower case, the cohort is one
+    of the six canonical labels, the number of patients is at least 1, the
+    seed is at least 0, and both numbers are written in digits without a
+    leading zero. Any other name that starts with ``synthetic_``, in whatever
+    case, raises a ValueError.
+    """
+    if not isinstance(name, str) or name[: len(_NAME_PREFIX)].lower() != _NAME_PREFIX:
+        return None
+    found = _NAME_RE.match(name)
+    if found is None or found.group(1) not in COHORT_SPECS:
+        raise ValueError(
+            f"{name!r} starts with {_NAME_PREFIX} and is not the name of a synthetic cohort, which reads "
+            f"{_NAME_PREFIX}<COHORT>_<patients>_<seed>: the cohort is one of {', '.join(COHORTS)}, there is "
+            "at least 1 patient, the seed is at least 0, and neither number has a leading zero"
+        )
+    return found.group(1), int(found.group(2)), int(found.group(3))
