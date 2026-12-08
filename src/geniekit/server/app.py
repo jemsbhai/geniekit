@@ -11,7 +11,7 @@ from __future__ import annotations
 from mcp.server import MCPServer
 
 from .._version import __version__
-from . import cohorts, metadata
+from . import cohorts, metadata, tables
 from .settings import Settings
 
 __all__ = ["INSTRUCTIONS", "NAME", "WITH_LEDGERS", "build", "instructions", "run"]
@@ -35,9 +35,12 @@ INSTRUCTIONS = (
 WITH_LEDGERS = (
     "This server holds ledgers. A ledger keeps every release that was given out for a cohort, and a count "
     "of a cohort is told only in a release of its ledger. list_cohorts lists the cohorts that have a "
-    "ledger, and describe_cohort gives the variables of one cohort with their levels and no count. The "
+    "ledger, and describe_cohort gives the variables of one cohort with their levels and no count. "
+    "list_audited_releases lists the releases that the ledger of a cohort holds, get_audited_release gives "
+    "one of them as its files, and audit_cohort audits all of them together and gives the verdict. The "
     "same can be read as resources: geniekit://cohorts, and geniekit://cohorts/ followed by the name of a "
-    "cohort."
+    "cohort. That address followed by /releases lists the releases of the cohort, and followed by "
+    "/releases/ and a number it gives one release."
 )
 
 
@@ -58,7 +61,9 @@ def build(settings: Settings | None = None) -> MCPServer:
     settings = Settings() if settings is None else settings
     server = MCPServer(NAME, instructions=instructions(settings), version=__version__)
     metadata.register(server)
-    cohorts.register(server, settings)
+    served = cohorts.register(server, settings)
+    if served is not None:
+        tables.register(server, settings, served)
     return server
 
 

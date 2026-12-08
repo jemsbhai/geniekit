@@ -6,14 +6,22 @@ is read from the environment, and a server offers nothing that needs a setting w
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
+from numbers import Real
 from pathlib import Path
 
 __all__ = ["Settings"]
 
 # how a message names the folder of a setting
 _FOLDERS = {"ledgers": "the folder of the ledgers", "releases": "the folder of the releases"}
+
+# how a message names a time of an audit
+_TIMES = {
+    "within": "the time in which an audit has to be settled",
+    "time_limit": "the time for one question of an audit",
+}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -29,13 +37,21 @@ class Settings:
     release, and with it a server reads only a release that has a ledger. So it is given only together with
     ``ledgers``.
 
-    Each of the two is the path of a folder that exists, and is held as a :class:`~pathlib.Path`. A setting
-    that cannot stand raises a ValueError. Each further setting comes with the part of the server that uses
-    it, as a field that is given by name.
+    ``within`` is the time in seconds in which an audit of the server has to be settled, and ``time_limit``
+    the time in seconds for one question that an audit puts to its solver. An audit that is not settled when
+    its time has passed is left open, and its verdict is then unsettled. Both have a value where the operator
+    gives none: 60 seconds and 10 seconds.
+
+    Each of the two folders is the path of a folder that exists, and is held as a :class:`~pathlib.Path`.
+    Each of the two times is a positive number, and is held as a float. A setting that cannot stand raises a
+    ValueError. Each further setting comes with the part of the server that uses it, as a field that is given
+    by name.
     """
 
     ledgers: Path | None = None
     releases: Path | None = None
+    within: float = 60.0
+    time_limit: float = 10.0
 
     def __post_init__(self) -> None:
         for name, words in _FOLDERS.items():
@@ -53,3 +69,14 @@ class Settings:
                 f"{_FOLDERS['releases']} is given without {_FOLDERS['ledgers']}, and a release that has no "
                 "ledger is never read"
             )
+        for name, words in _TIMES.items():
+            given = getattr(self, name)
+            if isinstance(given, bool) or not isinstance(given, Real):
+                raise TypeError(f"{name} must be a number of seconds, not {type(given).__name__}")
+            try:
+                seconds = float(given)
+            except OverflowError:
+                seconds = math.inf
+            if not (math.isfinite(seconds) and seconds > 0):
+                raise ValueError(f"{words}, {given}, is not a positive number of seconds")
+            object.__setattr__(self, name, seconds)

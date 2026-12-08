@@ -19,7 +19,8 @@ and compared with the index, the policy of the request makes its release with th
 the release is written and entered in the index only when the audit of all of them passes. A request whose
 audit fails or is not settled is refused. The answer then holds the verdict, and the ledger is left as it
 was. :func:`admit` takes a release that was made beforehand through the same step, as it is. :func:`read`
-gives a ledger as it stands, and it is under the lock as well.
+gives a ledger as it stands, and it is under the lock as well. So is :func:`files`, which gives the files of
+one release as the ledger holds them.
 
 The lock is taken through the operating system on the lock file, so it holds between processes, and it ends
 with the process that has it. It is meant for a local disk. A request can be given the time within which it
@@ -52,7 +53,7 @@ import os
 import re
 import shutil
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Integral, Real
 from pathlib import Path
@@ -77,6 +78,7 @@ __all__ = [
     "add",
     "admit",
     "digest",
+    "files",
     "make",
     "published_size",
     "read",
@@ -128,14 +130,19 @@ class Ledger:
     releases: tuple[Release, ...] = ()
     digests: tuple[str, ...] = ()
 
-    def audit(self, **options: Any) -> Audit:
+    def audit(self, *, within: float | None = None, **options: Any) -> Audit:
         """The audit of every release of the ledger, held together, at its threshold and with its cohort size.
 
-        The options are those of :func:`geniekit.aggregate.release.audit` other than ``k`` and
-        ``cohort_size``. A ledger without a release has nothing to audit, and a ValueError is raised.
+        ``within`` is the time in seconds in which the audit has to be settled, and None sets no such time.
+        Once it has passed, no further question is put to the solver, and the audit is left open. The other
+        options are those of :func:`geniekit.aggregate.release.audit` other than ``k`` and ``cohort_size``.
+        A ledger without a release has nothing to audit, and a ValueError is raised.
         """
+        ends = _ends(within)
         if not self.releases:
             raise ValueError("the ledger holds no release, so there is nothing to audit")
+        if ends is not None:
+            options["solver"] = _bounded(options.get("solver"), ends)
         return release.audit(*self.releases, k=self.k, cohort_size=self.cohort_size, **options)
 
 
@@ -164,20 +171,25 @@ class Answer:
         return self.release is not None
 
 
-def digest(folder: str | os.PathLike[str]) -> str:
+def digest(folder: str | os.PathLike[str] | Mapping[str, bytes]) -> str:
     """The SHA-256 of a release folder, as the index of a ledger records it.
 
     A text is made with one line for each file of the folder: the path of the file inside the folder, with
     ``/`` between its parts, a space, and the SHA-256 of the bytes of the file in hexadecimal digits. The
     lines are sorted, and each ends with a line feed. The SHA-256 of that text, in UTF-8, is returned.
+
+    In place of the folder its files can be given, as :func:`files` gives them: the bytes of each file under
+    its path inside the folder.
     """
-    root = Path(folder)
-    lines = sorted(
-        f"{path.relative_to(root).as_posix()} {hashlib.sha256(path.read_bytes()).hexdigest()}\n"
-        for path in root.rglob("*")
-        if path.is_file()
-    )
+    held = folder if isinstance(folder, Mapping) else _contents(Path(folder))
+    lines = sorted(f"{name} {hashlib.sha256(data).hexdigest()}\n" for name, data in held.items())
     return hashlib.sha256("".join(lines).encode("utf-8")).hexdigest()
+
+
+def _contents(root: Path) -> dict[str, bytes]:
+    """The files below a folder: the path of each inside it, with ``/`` between its parts, and its bytes."""
+    found = {path.relative_to(root).as_posix(): path for path in root.rglob("*") if path.is_file()}
+    return {name: found[name].read_bytes() for name in sorted(found)}
 
 
 # ----------------------------------------------------------------------------- the lock
@@ -522,6 +534,33 @@ def read(folder: str | os.PathLike[str], *, within: float | None = None) -> Ledg
     try:
         with _held(root, ends):
             return _load(root)
+    except _WaitError:
+        raise TimeoutError(f"{root.name}: the lock of the ledger was not had within the time given") from None
+
+
+def files(folder: str | os.PathLike[str], number: int, *, within: float | None = None) -> dict[str, bytes]:
+    """The files of one release of a ledger, as the ledger holds them.
+
+    ``number`` is the number under which the ledger holds the release. Each file is given by its path inside
+    the release folder, with ``/`` between its parts, and by its bytes, in the order of the paths. The SHA-256
+    that the index records for the release is taken over these paths and bytes, as :func:`digest` has it.
+
+    The ledger is read under its lock as :func:`read` reads it, with ``within`` as there, so the files are
+    those that the index records. A number under which the ledger holds no release raises an IndexError.
+    """
+    if isinstance(number, bool) or not isinstance(number, Integral):
+        raise TypeError(f"number must be an integer, not {type(number).__name__}")
+    root, ends = Path(folder), _ends(within)
+    try:
+        with _held(root, ends):
+            state = _load(root)
+            if not 1 <= number <= len(state.releases):
+                raise IndexError(f"{root.name}: the ledger holds no release {number}")
+            name = _name(int(number))
+            held = _contents(root / RELEASES / name)
+            if digest(held) != state.digests[number - 1]:
+                raise LedgerError(f"release {name}: its files are not those that the index recorded")
+            return held
     except _WaitError:
         raise TimeoutError(f"{root.name}: the lock of the ledger was not had within the time given") from None
 

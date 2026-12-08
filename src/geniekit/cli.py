@@ -352,7 +352,9 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     from .server import app, settings
 
     try:
-        chosen = settings.Settings(ledgers=args.ledgers, releases=args.releases)
+        chosen = settings.Settings(
+            ledgers=args.ledgers, releases=args.releases, within=args.within, time_limit=args.time_limit
+        )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -559,6 +561,21 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="FOLDER",
         help="the folder that holds the release folders, each named <COHORT>_<version>; it is the setting "
         "of the holder of access, and without it the server reads no release",
+    )
+    pm.add_argument(
+        "--within",
+        type=float,
+        default=60.0,
+        metavar="SECONDS",
+        help="seconds in which an audit of the server has to be settled; an audit that is not settled in "
+        "time is left open (default: 60)",
+    )
+    pm.add_argument(
+        "--time-limit",
+        type=float,
+        default=10.0,
+        metavar="SECONDS",
+        help="seconds for one question of an audit (default: 10)",
     )
     pm.set_defaults(func=cmd_mcp)
     return p

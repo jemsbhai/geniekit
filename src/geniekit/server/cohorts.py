@@ -238,16 +238,16 @@ class Cohorts:
         """The ledger folder of a served cohort; a :class:`RefusedError` for any other name."""
         return self.settings.ledgers / self.served(name).cohort
 
-    def _listed(self, name: str) -> ListedCohort:
-        """What the server tells about one cohort of :meth:`names`, and whether it serves it."""
+    def _read(self, name: str) -> tuple[ListedCohort, ledger.Ledger | None]:
+        """What the server tells about one cohort of :meth:`names`, and its ledger where that can be read."""
         kind = _kind(name)
         nothing = {"unit": None, "threshold": None, "cohort_size": None, "releases": None}
         try:
             held = ledger.read(self.settings.ledgers / name, within=WAIT)
         except TimeoutError:
-            return ListedCohort(cohort=name, kind=kind, served=False, reason=IN_USE, **nothing)
+            return ListedCohort(cohort=name, kind=kind, served=False, reason=IN_USE, **nothing), None
         except (ValueError, OSError):
-            return ListedCohort(cohort=name, kind=kind, served=False, reason=NOT_MADE, **nothing)
+            return ListedCohort(cohort=name, kind=kind, served=False, reason=NOT_MADE, **nothing), None
         reason = None
         if not _as_made(name, held):
             reason = NOT_MADE
@@ -256,7 +256,7 @@ class Cohorts:
                 reason = NO_RELEASES
             elif not (self.settings.releases / name).is_dir():
                 reason = NO_FOLDER
-        return ListedCohort(
+        entry = ListedCohort(
             cohort=name,
             kind=kind,
             served=reason is None,
@@ -266,17 +266,33 @@ class Cohorts:
             cohort_size=held.cohort_size,
             releases=len(held.releases),
         )
+        return entry, held
 
-    def served(self, name: str) -> ListedCohort:
-        """One cohort that the server serves; a :class:`RefusedError` in its words for any other name."""
+    def _listed(self, name: str) -> ListedCohort:
+        """What the server tells about one cohort of :meth:`names`, and whether it serves it."""
+        return self._read(name)[0]
+
+    def _served(self, name: str) -> tuple[ListedCohort, ledger.Ledger]:
+        """One cohort that the server serves, and its ledger; a :class:`RefusedError` for any other name."""
         names = self.names()
         if name not in names:
             known = f"Its cohorts are {', '.join(names)}." if names else "It has none."
             raise RefusedError(f"This server has no cohort {name!r}. {known}")
-        entry = self._listed(name)
-        if not entry.served:
+        entry, held = self._read(name)
+        if held is None or not entry.served:
             raise RefusedError(f"The cohort {name} is not served. {entry.reason}")
-        return entry
+        return entry, held
+
+    def served(self, name: str) -> ListedCohort:
+        """One cohort that the server serves; a :class:`RefusedError` in its words for any other name."""
+        return self._served(name)[0]
+
+    def held(self, name: str) -> ledger.Ledger:
+        """The ledger of a served cohort as it stands; a :class:`RefusedError` for any other name.
+
+        The ledger is read anew, under its lock, so it holds every release that was given out by then.
+        """
+        return self._served(name)[1]
 
     # -- the table of patients -------------------------------------------------
     def patients(self, name: str) -> pd.DataFrame:

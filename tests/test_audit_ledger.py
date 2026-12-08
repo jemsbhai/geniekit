@@ -250,6 +250,42 @@ def test_a_request_is_refused_once_its_time_has_passed(tmp_path):
             ledger.read(folder, within=within)
 
 
+def test_the_audit_of_a_ledger_is_left_open_once_its_time_has_passed(tmp_path):
+    state = ledger.read(two_releases(tmp_path))
+    settled = state.audit()
+    assert settled.passes is True and settled.releases == 2
+    limits = []
+
+    def slow(program, time_limit):
+        limits.append(time_limit)
+        time.sleep(1.5)
+        return audit.highs(program, time_limit)
+
+    # the first question took longer than the audit has, so no further question reached the solver
+    left_open = state.audit(within=1.0, solver=slow)
+    assert left_open.verdict == "unsettled" and left_open.passes is None and left_open.releases == 2
+    assert len(limits) == 1 and 0 < limits[0] <= 1.0
+    limits.clear()
+
+    def quick(program, time_limit):
+        limits.append(time_limit)
+        return audit.highs(program, time_limit)
+
+    # with time enough the audit is the one that has no time, and a question gets the time limit of one
+    # question while that is the shorter one
+    in_time = state.audit(within=WAIT, time_limit=1.5, solver=quick)
+    assert in_time.passes is True and dict(in_time.result.findings) == dict(settled.result.findings)
+    assert len(limits) > 1 and set(limits) == {1.5}
+    # the solver of the package is held to the time as well
+    assert state.audit(within=WAIT).passes is True
+    for within in (0, -1, True, "1"):
+        with pytest.raises(ValueError, match="within"):
+            state.audit(within=within, solver=never)
+    # a ledger without a release has nothing to audit, with a time as without one
+    with pytest.raises(ValueError, match="nothing to audit"):
+        ledger.read(new(tmp_path / "empty")).audit(within=WAIT)
+
+
 def test_both_audited_policies_share_one_ledger(tmp_path):
     folder = new(tmp_path)
     assert ledger.admit(folder, by_sex_and_stage()).number == 1
@@ -356,6 +392,68 @@ def test_the_sha256_of_a_release_is_taken_over_its_files(tmp_path):
     changed = ledger.digest(folder)
     (folder / "tables" / "w.csv").write_bytes(b"")
     assert len({expected, changed, ledger.digest(folder)}) == 3
+
+
+def test_the_files_of_a_release_are_given_as_the_ledger_holds_them(tmp_path):
+    folder = two_releases(tmp_path)
+    before = files(folder)
+    first = ledger.files(folder, 1)
+    # each file under its path inside the release folder, with / between the parts, in the order of the paths
+    assert list(first) == ["release.json", "tables/sex_by_stage.csv"]
+    entered = folder / "releases" / "000001"
+    assert first == {path: data for path, data in files(entered).items() if data is not None}
+    # by hand: the table of all 720 patients, with four counts hidden around the 3 women at stage I
+    assert first["tables/sex_by_stage.csv"] == (
+        b"sex,I,II,III,IV,total\nFemale,[c],[c],51,280,394\nMale,[c],[c],22,280,326\ntotal,9,78,73,560,720\n"
+    )
+    # the SHA-256 of the index is taken over these paths and bytes
+    state = ledger.read(folder)
+    assert ledger.digest(first) == ledger.digest(entered) == state.digests[0]
+    # the lines of that text are sorted, so the order in which the files are given does not matter
+    assert ledger.digest(dict(reversed(first.items()))) == state.digests[0]
+    second = ledger.files(folder, 2, within=WAIT)
+    assert list(second) == ["release.json", "tables/stage_women.csv"]
+    assert ledger.digest(second) == state.digests[1] != state.digests[0]
+    # written to a folder, the files are the release that the ledger holds
+    for path, data in second.items():
+        target = tmp_path / "copy" / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    assert release.read(tmp_path / "copy") == state.releases[1]
+    # a number under which the ledger holds no release, and what is no number
+    for number in (0, 3, -1):
+        with pytest.raises(IndexError):
+            ledger.files(folder, number)
+    for number in (True, "1", 1.0, None):
+        with pytest.raises(TypeError):
+            ledger.files(folder, number)
+    with pytest.raises(ValueError, match="within"):
+        ledger.files(folder, 1, within=0)
+    # reading changes nothing
+    assert files(folder) == before
+    # a folder that is no ledger, and a ledger that is not as its index records it: no release of it is given
+    with pytest.raises(ledger.LedgerError, match="not a ledger"):
+        ledger.files(tmp_path / "nowhere", 1)
+    edit(folder / "releases" / "000002" / "tables" / "stage_women.csv", "280", "281")
+    for number in (1, 2):
+        with pytest.raises(ledger.LedgerError, match="not those that the index recorded"):
+            ledger.files(folder, number)
+
+
+def test_a_file_that_changes_while_the_ledger_is_read_is_not_given(tmp_path, monkeypatch):
+    folder = two_releases(tmp_path)
+    read = release.read
+
+    def changed_after(source):
+        made = read(source)
+        if Path(source).name == "000002":
+            # the last release was compared with the index and read: now a count of the first one changes
+            edit(folder / "releases" / "000001" / "tables" / "sex_by_stage.csv", "51", "52")
+        return made
+
+    monkeypatch.setattr(release, "read", changed_after)
+    with pytest.raises(ledger.LedgerError, match="not those that the index recorded"):
+        ledger.files(folder, 1)
 
 
 # ----------------------------------------------------------------------------- a ledger that was changed
@@ -586,6 +684,39 @@ def test_a_step_has_the_lock_until_it_ends(tmp_path):
         worker.join(WAIT)
     assert not worker.is_alive() and answers[0].verdict == "pass" and answers[0].number == 1
     assert ledger.read(folder, within=WAIT).releases == (answers[0].release,)
+
+
+def test_the_files_of_a_release_are_read_under_the_lock(tmp_path):
+    folder = new(tmp_path, 87)
+    assert ledger.add(folder, line(3, 17, 17, 50), "audited-suppression").number == 1
+    held, go = threading.Event(), threading.Event()
+    answers = []
+
+    def slow(program, time_limit):
+        held.set()
+        go.wait(WAIT)
+        return audit.highs(program, time_limit)
+
+    def work():
+        # the same table once more: it is made with the first release standing, which takes the solver
+        answers.append(ledger.add(folder, line(3, 17, 17, 50), "audited-suppression", solver=slow))
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    try:
+        ends = time.monotonic() + WAIT
+        while not held.wait(0.05):
+            assert worker.is_alive(), "the step ended without a question to its solver"
+            assert time.monotonic() < ends, "the step did not reach its solver in time"
+        # while a step is at work, the files of a release that stands are not read
+        with pytest.raises(TimeoutError):
+            ledger.files(folder, 1, within=SHORT)
+    finally:
+        go.set()
+        worker.join(WAIT)
+    assert not worker.is_alive() and answers[0].verdict == "pass" and answers[0].number == 2
+    for number in (1, 2):
+        assert list(ledger.files(folder, number, within=WAIT)) == ["release.json", "tables/v.csv"]
 
 
 CHILD = """
