@@ -8,11 +8,12 @@ from a table with one row per patient, they are never written to disk, and a pol
 part is given by its members, or it is a filtered population: the patients who have chosen levels of one
 or more variables, which the truth then declares as the release format has it.
 :func:`classify` says what the levels of a variable are: the values as text, in ascending order, with the
-patients who have no value in a level of their own. :func:`routine` lists the routine tables of a table of
-patients by a fixed rule, and :func:`smallest` names the level with the fewest patients. :func:`request`
-counts the one table that a request names, of the cohort or of a filtered population that is named from
-its definition, and it refuses a request that would bring in more cells of the cohort than its caller
-allows. :func:`check` refuses a truth whose counts do not add up.
+patients who have no value in a level of their own. :func:`row_variables` names the row variables of a table
+of patients by a fixed rule, :func:`routine` lists the routine tables of these variables, and
+:func:`smallest` names the level with the fewest patients. :func:`request` counts the one table that a
+request names, of the cohort or of a filtered population that is named from its definition, and it refuses a
+request that would bring in more cells of the cohort than its caller allows. :func:`check` refuses a truth
+whose counts do not add up.
 
 The populations and tables are those of the release format, so a truth and the release made from it share
 their declarations and the keys of their counts. A truth can also hold statistics that are not functions
@@ -48,6 +49,7 @@ __all__ = [
     "classify",
     "request",
     "routine",
+    "row_variables",
     "smallest",
     "tabulate",
 ]
@@ -421,11 +423,23 @@ def _few(column: pd.Series, most: int) -> bool:
     return True
 
 
-def _row_variables(frame: pd.DataFrame, without: Iterable[str], most: int) -> list[str]:
+def row_variables(frame: pd.DataFrame, *, without: Iterable[str] = LEFT_OUT, most: int = MOST) -> list[str]:
     """The row variables of a table of patients, in the order of its columns.
 
     A row variable is a column that takes at most ``most`` values and has at least two levels, other than the
-    columns named in ``without``. The routine tables and the table of a request both go by this one rule.
+    columns named in ``without``. The rows without a value are a level and not a value. So a column with one
+    value and none missing is left out, and so is a column that is missing for every patient, while a column
+    with one value that is missing for some patients is a row variable.
+
+    The routine tables and the table of a request both go by this one rule: :func:`routine` makes its tables
+    of these variables, and :func:`request` takes no other column for its table and its filters, each with
+    the same ``without`` and ``most``. The result holds the names of the columns and no count, and
+    :func:`classify` gives the levels of each.
+
+    A row variable needs a name that the release format takes for a variable, which is one of letters, digits
+    and the character _ that starts with a letter. A column that is a row variable by the rule and is named
+    otherwise raises a ValueError. A column that is not left out and takes at most ``most`` values is
+    classified, so a value in it that cannot be a level raises the ValueError of :func:`classify`.
     """
     left_out = set(without)
     rows: list[str] = []
@@ -463,7 +477,7 @@ def routine(
     The one-way tables come first, in the order of the columns. A table is named after its variables, in
     lower case.
     """
-    rows = _row_variables(frame, without, most)
+    rows = row_variables(frame, without=without, most=most)
     used = [name for name in stratifiers if name in rows]
     layouts: dict[str, Table] = {}
 
@@ -537,8 +551,8 @@ def request(
     ``rows`` names the variable of a one-way table, and ``rows`` and ``columns`` name the two variables of a
     two-way table. ``filters`` maps each filter variable to its chosen levels, as :func:`tabulate` takes
     them: in any order, one level as a text, at least one level of the variable and not all of them. Every
-    variable that a request names has to be a row variable of ``frame`` by the rule of :func:`routine`, with
-    the same ``without`` and ``most``, and a filter variable cannot classify the table.
+    variable that a request names has to be a row variable of ``frame`` by the rule of :func:`row_variables`,
+    with the same ``without`` and ``most``, and a filter variable cannot classify the table.
 
     ``limit`` has no default. A request brings in the cells of the cohort over its table variables and its
     filter variables, and their number is the product of the numbers of levels of these variables, the level
@@ -569,7 +583,7 @@ def request(
             raise KeyError(variable)
     if len(set(table)) != len(table):
         raise ValueError("a request names one variable for its table, or two different ones")
-    allowed = _row_variables(frame, without, most)
+    allowed = row_variables(frame, without=without, most=most)
     named = [*table, *sorted(wanted)]
     for variable in named:
         if variable not in allowed:

@@ -478,6 +478,98 @@ def analytic() -> pd.DataFrame:
 ROWS = ["institution", "sex", "race_ethnicity", "stage_dx", "liver_mets", "twelve", "twelve_or_none"]
 
 
+def test_the_row_variables_are_named_in_the_order_of_the_columns():
+    table = analytic()
+    before = table.copy()
+    rows = model.row_variables(table)
+    assert type(rows) is list and rows == ROWS
+    pd.testing.assert_frame_equal(table, before)  # the table passed in is left as it is
+    # the order is that of the columns, whatever the order of the rows and the index of the table
+    assert model.row_variables(table[table.columns[::-1]]) == ROWS[::-1]
+    assert model.row_variables(table.iloc[::-1].set_index("sex", drop=False)) == ROWS
+    # the rows without a value are a level and not a value: one value, or none, makes a row variable, and
+    # neither one value with nothing missing nor a column without any value does
+    assert "stage_dx" in rows and not {"mets_bone", "nothing", "blank"} & set(rows)
+    assert model.row_variables(table, most=1) == ["stage_dx"] and model.row_variables(table, most=0) == []
+    # twelve values make a row variable, with or without rows that have none, and thirteen do not
+    assert {"twelve", "twelve_or_none"} <= set(rows) and "thirteen" not in rows
+    # other columns can be left out and another bound given, and a name that is no column changes nothing
+    assert model.row_variables(table, without=()) == ["ca_seq", *ROWS[:5], "mets_liver", *ROWS[5:]]
+    fewer = model.row_variables(table, without=[*model.LEFT_OUT, "sex", "no such column"])
+    assert fewer == [name for name in ROWS if name != "sex"]
+    assert model.row_variables(table, most=13) == [*ROWS[:6], "thirteen", "twelve_or_none"]
+    assert model.row_variables(table, most=11) == ROWS[:5]
+    assert model.row_variables(table, without=("sex",), most=3) == [
+        "ca_seq",
+        "institution",
+        "stage_dx",
+        "liver_mets",
+        "mets_liver",
+    ]
+    # a table without a row variable, and a table without a row
+    assert model.row_variables(table[["cohort", "record_id", "age_dx_years", "mets_bone"]]) == []
+    assert model.row_variables(table.iloc[:0]) == []
+
+
+def test_the_routine_tables_and_a_request_go_by_the_row_variables():
+    table = analytic()
+    for words in ({}, {"without": ()}, {"most": 13}, {"most": 11}, {"without": ("sex",), "most": 3}):
+        rows = model.row_variables(table, **words)
+        # the one-way routine tables are the tables of the row variables, in their order
+        tables = model.routine(table, **words)
+        assert [layout.rows for layout in tables.values() if layout.columns is None] == rows
+        # a request takes a row variable for its table and for a filter, and no other column
+        asking = {"limit": 200, "cohort": "TEST v1", **words}
+        for column in table.columns:
+            other = next(name for name in rows if name != column)
+            first = model.classify(table[column])[0][:1]
+            if column in rows:
+                asked = model.request(table, column, **asking)
+                assert list(asked.tables) == [column] and asked.counts["all"] == 26
+                part = model.request(table, other, filters={column: first}, **asking)
+                assert list(part.tables) == [other] and len(part.populations) == 2
+            else:
+                for terms in ({"rows": column}, {"rows": other, "filters": {column: first}}):
+                    with pytest.raises(ValueError, match="not a row variable"):
+                        model.request(table, **terms, **asking)
+
+
+def test_a_row_variable_that_the_release_format_cannot_hold_is_refused():
+    # a value that cannot be a level: the variable is named, and the value is not shown
+    odd = analytic()
+    odd.loc[3, "institution"] = "zq=zq"
+    with pytest.raises(ValueError, match="institution") as refused:
+        model.row_variables(odd)
+    assert "zq" not in str(refused.value)
+    # a column with too many values is not looked at any further, and neither is a column that is left out
+    odd = analytic()
+    odd.loc[3, "thirteen"] = "zq=zq"
+    odd.loc[3, "cohort"] = "zq=zq"
+    assert model.row_variables(odd) == ROWS
+    # the name of a row variable has to do as the name of a variable
+    for name in ("6 mo", "stage-dx", "_twelve", 12):
+        with pytest.raises(ValueError, match="row variable by the rule"):
+            model.row_variables(analytic().rename(columns={"twelve": name}))
+    # a column that is no row variable may have any name
+    assert model.row_variables(analytic().rename(columns={"thirteen": "6 mo", "mets_bone": 12})) == ROWS
+
+
+@pytest.mark.parametrize("cohort", COHORTS)
+def test_the_row_variables_of_a_synthetic_cohort(cohort):
+    data = harmonize.harmonize(synthetic.generate(cohort, n_patients=200, seed=3))
+    table = aggregate.first_index_cancers(aggregate.analytic_table(data))
+    rows = model.row_variables(table)
+    assert rows and len(set(rows)) == len(rows) and set(rows) <= set(table.columns)
+    # no identifier and no continuous variable is a row variable, and each one has from 2 to 13 levels
+    assert not set(rows) & {*model.LEFT_OUT, "age_dx_years", "follow_up_days"}
+    levels = {name: model.classify(table[name])[0] for name in rows}
+    assert all(2 <= len(listed) <= model.MOST + 1 for listed in levels.values())
+    # with the levels that classify gives, they are what the routine tables declare of the cohort
+    truth = model.tabulate(table, model.routine(table), cohort=f"{cohort} synthetic")
+    declared = truth.populations["all"].variables
+    assert declared == levels and list(declared) == rows
+
+
 def test_routine_tables_follow_the_rule():
     assert model.STRATIFIERS == ("sex", "stage_dx", "institution", "liver_mets", "race_ethnicity")
     assert model.LEFT_OUT == ("cohort", "record_id", "ca_seq", "mets_liver") and model.MOST == 12
