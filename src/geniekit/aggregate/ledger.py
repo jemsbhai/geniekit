@@ -35,6 +35,11 @@ unusable: it may no longer hold everything that was given out, and :class:`Ledge
 
 A release is entered when the index names it, whether or not the caller then receives it. A ledger can
 therefore hold a release that no one has. It does not lack one that it gave out.
+
+The ledgers of several cohorts lie in one folder, each in a subfolder that is named as its cohort.
+:data:`COHORT_NAME` is the form of such a name, and :func:`published_size` gives the number of patients that
+a name settles. The command line makes a ledger by these two, and the server holds the ledgers that it serves
+to them.
 """
 
 from __future__ import annotations
@@ -53,12 +58,14 @@ from numbers import Integral, Real
 from pathlib import Path
 from typing import Any
 
+from .. import releases, synthetic
 from . import model, policies, release
 from .audit import LIMIT, Program, Solver, highs
 from .model import Truth
 from .release import Audit, FormatError, Release
 
 __all__ = [
+    "COHORT_NAME",
     "FORMAT",
     "INDEX",
     "LOCK",
@@ -71,6 +78,7 @@ __all__ = [
     "admit",
     "digest",
     "make",
+    "published_size",
     "read",
 ]
 
@@ -79,6 +87,10 @@ INDEX = "ledger.json"
 LOCK = "ledger.lock"
 RELEASES = "releases"
 POLICIES = ("audited-suppression", "audited-rounding")
+
+#: The name of a cohort as the name of its ledger folder: letters, digits and the characters ``_ . -``, with a
+#: letter or a digit at both ends. Such a name is the name of one folder on every system.
+COHORT_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?\Z")
 
 _MARK = "writing-"
 _MARKED = re.compile(r"writing-([0-9]{6})\Z")
@@ -433,6 +445,31 @@ def _fits(state: Ledger, cohort: str, unit: str, k: int | None = None) -> None:
         )
     if k is not None and k != state.k:
         raise ValueError(f"the ledger has the threshold k = {state.k}, and the release declares another")
+
+
+# ----------------------------------------------------------------------------- the names of cohorts
+def published_size(name: str) -> tuple[int, str] | None:
+    """The number of patients that the name of a cohort settles, and what settles it; None for neither.
+
+    A synthetic cohort states its number of patients in its name, and the registry of the package publishes
+    the number of every public release, which is named as ``geniekit download`` names its folder,
+    ``<COHORT>_<version>``. A cohort has one name: a name that is that of a public release in another case of
+    its letters raises a ValueError, and so does a name that starts with ``synthetic_`` and is not the name of
+    a synthetic cohort (:func:`geniekit.synthetic.parse_name`).
+    """
+    made = synthetic.parse_name(name)
+    if made is not None:
+        return made[1], "from the name of the synthetic cohort"
+    for known in releases.list_releases():
+        folder = f"{known.cohort}_{known.version}"
+        if name == folder:
+            return known.n_patients, "from the registry of the package"
+        if name.lower() == folder.lower():
+            raise ValueError(
+                f"{name} differs from the public release {folder} only in the case of its letters; name "
+                "the cohort as the registry does"
+            )
+    return None
 
 
 # ----------------------------------------------------------------------------- making, reading, the step

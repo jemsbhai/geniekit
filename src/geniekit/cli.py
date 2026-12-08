@@ -10,19 +10,15 @@ by that command alone.
 from __future__ import annotations
 
 import argparse
-import re
 import sys
 from collections.abc import Sequence
 
 import pandas as pd
 
-from . import aggregate, dictionary, harmonize, io, lot, releases, synthetic
+from . import aggregate, dictionary, harmonize, io, lot, releases
 from ._version import __version__
 from .aggregate import ledger
 from .aggregate import release as audit_release
-
-# the name of a cohort as the name of its ledger folder
-_COHORT_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?\Z")
 
 
 def _print_frame(frame: pd.DataFrame, max_rows: int | None = None) -> None:
@@ -289,33 +285,11 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return report.exit_code
 
 
-def _published_size(name: str) -> tuple[int, str] | None:
-    """The number of patients that the name of a cohort settles, and what settles it; None for neither.
-
-    A synthetic cohort states its number of patients in its name, and the registry of the package publishes
-    the number of every public release, which is named as ``geniekit download`` names its folder. A name
-    that is one of these in another case of its letters raises a ValueError.
-    """
-    made = synthetic.parse_name(name)
-    if made is not None:
-        return made[1], "from the name of the synthetic cohort"
-    for known in releases.list_releases():
-        folder = f"{known.cohort}_{known.version}"
-        if name == folder:
-            return known.n_patients, "from the registry of the package"
-        if name.lower() == folder.lower():
-            raise ValueError(
-                f"{name} differs from the public release {folder} only in the case of its letters; name "
-                "the cohort as the registry does"
-            )
-    return None
-
-
 def cmd_ledger(args: argparse.Namespace) -> int:
     from pathlib import Path
 
     name = args.cohort
-    if _COHORT_NAME.match(name) is None:
+    if ledger.COHORT_NAME.match(name) is None:
         print(
             "error: the name of a cohort is also the name of its ledger folder: letters, digits and the "
             "characters _ . - are taken, with a letter or a digit at both ends",
@@ -325,7 +299,7 @@ def cmd_ledger(args: argparse.Namespace) -> int:
     folder = Path(args.ledgers) / name
     if args.ledger_command == "make":
         try:
-            known = _published_size(name)
+            known = ledger.published_size(name)
             if known is None and args.cohort_size is None:
                 raise ValueError(
                     f"{name} is neither a synthetic cohort nor a public release of the registry, so its "
@@ -377,7 +351,12 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         return 2
     from .server import app, settings
 
-    return app.run(settings.Settings())
+    try:
+        chosen = settings.Settings(ledgers=args.ledgers, releases=args.releases)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    return app.run(chosen)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -566,7 +545,20 @@ def build_parser() -> argparse.ArgumentParser:
         "mcp",
         help="serve the package over the Model Context Protocol (needs the extra mcp)",
         description="Serve the package over the Model Context Protocol on standard input and output. "
-        "A client starts this command as a subprocess; it ends when the client closes its input.",
+        "A client starts this command as a subprocess; it ends when the client closes its input. Every "
+        "setting of the server is an argument of this command, and none is read from the environment.",
+    )
+    pm.add_argument(
+        "--ledgers",
+        metavar="FOLDER",
+        help="the folder of the ledgers, which holds one subfolder for each cohort, made with geniekit "
+        "ledger make; without it the server serves no cohort",
+    )
+    pm.add_argument(
+        "--releases",
+        metavar="FOLDER",
+        help="the folder that holds the release folders, each named <COHORT>_<version>; it is the setting "
+        "of the holder of access, and without it the server reads no release",
     )
     pm.set_defaults(func=cmd_mcp)
     return p

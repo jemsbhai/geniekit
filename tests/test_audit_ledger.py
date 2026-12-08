@@ -683,3 +683,32 @@ def test_tables_of_a_synthetic_cohort_go_through_a_ledger(tmp_path):
     state = ledger.read(folder)
     assert state.releases == (alone, standing) and state.cohort_size == size
     assert dict(state.audit().result.findings) == dict(report.result.findings)
+
+
+# ----------------------------------------------------------------------------- the names of cohorts
+def test_the_name_of_a_cohort_names_one_folder_on_every_system():
+    for name in ("a", "TEST_v1", "CRC_v2.0-public", "synthetic_CRC_200_3", "x.y-z_0"):
+        assert ledger.COHORT_NAME.match(name), name
+    for name in ("", ".", "..", "a/b", "a\\b", "../x", "x y", " x", "x.", "x_", "_x", "C:x", "x*", "\u00e9"):
+        assert ledger.COHORT_NAME.match(name) is None, name
+    # a line break after a name is not part of a name
+    assert ledger.COHORT_NAME.match("x\n") is None
+
+
+def test_the_name_of_a_cohort_settles_its_number_of_patients(monkeypatch):
+    def never(*given, **options):
+        raise AssertionError("the name is enough: no cohort is generated")
+
+    monkeypatch.setattr(synthetic, "generate", never)
+    assert ledger.published_size("synthetic_CRC_200_3") == (200, "from the name of the synthetic cohort")
+    # by hand, from the registry: the colorectal release has 1485 patients
+    assert ledger.published_size("CRC_v2.0-public") == (1485, "from the registry of the package")
+    # any other cohort has its number from the operator
+    for name in ("TEST_v1", "CRC", "CRC_v9.9-public", "CRC v2.0-public"):
+        assert ledger.published_size(name) is None
+    # a cohort has one name: another case of a public release, and what only starts as a synthetic name
+    for name in ("crc_v2.0-public", "CRC_V2.0-PUBLIC", "synthetic_crc_200_3", "Synthetic_CRC_200_3"):
+        with pytest.raises(ValueError):
+            ledger.published_size(name)
+    with pytest.raises(ValueError, match="synthetic_<COHORT>_<patients>_<seed>"):
+        ledger.published_size("synthetic_CRC_200")

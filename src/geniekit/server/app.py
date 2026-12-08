@@ -1,8 +1,9 @@
 """The server object and how it is served.
 
 :func:`build` makes the server for the settings of an operator, with every tool that these settings
-allow. :func:`run` serves it over standard input and output, where a client starts the server as a
-subprocess and the two exchange one JSON-RPC message per line.
+allow, and :func:`instructions` gives what such a server tells a client about itself. :func:`run` serves it
+over standard input and output, where a client starts the server as a subprocess and the two exchange one
+JSON-RPC message per line.
 """
 
 from __future__ import annotations
@@ -10,10 +11,10 @@ from __future__ import annotations
 from mcp.server import MCPServer
 
 from .._version import __version__
-from . import metadata
+from . import cohorts, metadata
 from .settings import Settings
 
-__all__ = ["INSTRUCTIONS", "NAME", "build", "run"]
+__all__ = ["INSTRUCTIONS", "NAME", "WITH_LEDGERS", "build", "instructions", "run"]
 
 #: The name under which the server presents itself to a client.
 NAME = "geniekit"
@@ -21,23 +22,43 @@ NAME = "geniekit"
 #: What a client is told about the server as a whole. A host program may pass it on to its model.
 INSTRUCTIONS = (
     "This server belongs to the Python package geniekit for the six public AACR Project GENIE BPC cohorts "
-    "(NSCLC, CRC, BrCa, PANC, Prostate, BLADDER). Its tools answer from the metadata that the package "
-    "ships, and no cohort is read for them. list_public_releases lists the public releases. "
+    "(NSCLC, CRC, BrCa, PANC, Prostate, BLADDER). Four of its tools answer from the metadata that the "
+    "package ships, and no cohort is read for them. list_public_releases lists the public releases. "
     "lookup_variable shows how each cohort declares a variable, and list_variable_differences lists the "
     "variables that the cohorts do not declare alike. list_crosswalk_rules lists the rules by which the "
     "package harmonizes the cohorts. The same metadata can be read as resources: geniekit://registry, "
-    "geniekit://dictionary and geniekit://crosswalk."
+    "geniekit://dictionary and geniekit://crosswalk. summarize_synthetic_cohort says what a synthetic "
+    "cohort is made of: the package generates such a cohort from a seed, and no patient in it is real."
 )
+
+#: What a server that has a folder of ledgers tells in addition.
+WITH_LEDGERS = (
+    "This server holds ledgers. A ledger keeps every release that was given out for a cohort, and a count "
+    "of a cohort is told only in a release of its ledger. list_cohorts lists the cohorts that have a "
+    "ledger, and describe_cohort gives the variables of one cohort with their levels and no count. The "
+    "same can be read as resources: geniekit://cohorts, and geniekit://cohorts/ followed by the name of a "
+    "cohort."
+)
+
+
+def instructions(settings: Settings | None = None) -> str:
+    """What a server with these settings tells a client about itself."""
+    if settings is None or settings.ledgers is None:
+        return INSTRUCTIONS
+    return f"{INSTRUCTIONS} {WITH_LEDGERS}"
 
 
 def build(settings: Settings | None = None) -> MCPServer:
     """Make the server for ``settings``, or for no setting at all.
 
     Every call makes a new server object. Its tools are added in a fixed order, so that two servers with
-    the same settings list the same tools in the same order.
+    the same settings list the same tools in the same order. A tool that needs a setting is there only
+    where the setting was given.
     """
-    server = MCPServer(NAME, instructions=INSTRUCTIONS, version=__version__)
+    settings = Settings() if settings is None else settings
+    server = MCPServer(NAME, instructions=instructions(settings), version=__version__)
     metadata.register(server)
+    cohorts.register(server, settings)
     return server
 
 

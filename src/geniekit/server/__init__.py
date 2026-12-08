@@ -4,8 +4,9 @@ The server needs the extra ``mcp`` (``pip install geniekit[mcp]``), which brings
 protocol. ``geniekit mcp`` starts it. The command line imports this package for that command alone, so
 that everything else works without the SDK.
 
-Modules: ``settings`` (what an operator sets), ``app`` (the server object and how it is served) and
-``metadata`` (tools and resources on the metadata that the package ships).
+Modules: ``settings`` (what an operator sets), ``app`` (the server object and how it is served),
+``metadata`` (tools and resources on the metadata that the package ships) and ``cohorts`` (the cohorts that
+a server serves, and what it tells about them without a count).
 """
 
 from .app import build, run
