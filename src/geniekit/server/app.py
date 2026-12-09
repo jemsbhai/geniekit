@@ -1,9 +1,9 @@
 """The server object and how it is served.
 
-:func:`build` makes the server for the settings of an operator, with every tool that these settings
-allow, and :func:`instructions` gives what such a server tells a client about itself. :func:`run` serves it
-over standard input and output, where a client starts the server as a subprocess and the two exchange one
-JSON-RPC message per line.
+:func:`build` makes the server for the settings of an operator, with every tool, resource and prompt that
+these settings allow, and :func:`instructions` gives what such a server tells a client about itself.
+:func:`run` serves it over standard input and output, where a client starts the server as a subprocess and
+the two exchange one JSON-RPC message per line.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from __future__ import annotations
 from mcp.server import MCPServer
 
 from .._version import __version__
-from . import cohorts, metadata, tables
+from . import cohorts, metadata, prompts, tables
 from .settings import Settings
 
 __all__ = ["INSTRUCTIONS", "NAME", "WITH_LEDGERS", "build", "instructions", "run"]
@@ -54,9 +54,9 @@ def instructions(settings: Settings | None = None) -> str:
 def build(settings: Settings | None = None) -> MCPServer:
     """Make the server for ``settings``, or for no setting at all.
 
-    Every call makes a new server object. Its tools are added in a fixed order, so that two servers with
-    the same settings list the same tools in the same order. A tool that needs a setting is there only
-    where the setting was given.
+    Every call makes a new server object. Its tools, its resources and its prompts are added in a fixed
+    order, so that two servers with the same settings list the same of each in the same order. What needs
+    a setting is there only where the setting was given.
     """
     settings = Settings() if settings is None else settings
     server = MCPServer(NAME, instructions=instructions(settings), version=__version__)
@@ -64,6 +64,7 @@ def build(settings: Settings | None = None) -> MCPServer:
     served = cohorts.register(server, settings)
     if served is not None:
         tables.register(server, settings, served)
+    prompts.register(server, served)
     return server
 
 
