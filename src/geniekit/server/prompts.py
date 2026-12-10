@@ -4,7 +4,9 @@ A prompt is a request in plain words that the user of a host program picks from 
 arguments, and the text that the server makes of them goes into the conversation as if the user had typed it.
 Every prompt of this server asks for an answer from its tools, names them in the order in which they are to
 be called, and says what the answer may hold. A count of a cohort is told only in a release of its ledger, so
-the prompt for a table leads to the audited releases that the ledger holds and to nothing else.
+the prompt for a table leads to the audited releases that the ledger holds. On a server that gives tables on
+demand it leads on to the request for a table that the ledger does not hold yet, and on any other server to
+nothing else.
 
 The text of a prompt is made of fixed words and of its arguments. Each argument is checked against a list
 that the server tells anyway: the variables and the tables of the data dictionary, the cohorts that it
@@ -37,9 +39,11 @@ from mcp.types import (
 from pydantic import Field
 
 from .. import dictionary, releases
+from ..aggregate import ledger
 from .cohorts import COHORT, Cohorts, RefusedError
 from .metadata import DICTIONARY_TABLE, _described, _label, lookup_variable
-from .tables import RELEASE, RELEASES
+from .settings import Settings
+from .tables import RELEASE, RELEASES, _in_table, _no_level, _no_variable, _one_variable
 
 __all__ = ["MOST", "PROMPTS", "Prompts", "compare_variable", "register"]
 
@@ -152,11 +156,13 @@ class Prompts:
 
     ``served`` is the :class:`~geniekit.server.cohorts.Cohorts` of a server that has a folder of ledgers. It
     is None for a server without one, which has the prompt on the metadata and the lists of the metadata
-    alone. Nothing is kept between two questions.
+    alone. ``settings`` are the settings of the server: where they hold the limit of a request, the prompt
+    for a table leads on to the tool that asks for one. Nothing is kept between two questions.
     """
 
-    def __init__(self, served: Cohorts | None = None) -> None:
+    def __init__(self, served: Cohorts | None = None, settings: Settings | None = None) -> None:
         self.cohorts = served
+        self.on_demand = settings is not None and settings.limit is not None
 
     # -- the cohorts of the server ---------------------------------------------
     def _served(self) -> Cohorts:
@@ -238,7 +244,9 @@ class Prompts:
         The table is named by the variable of its rows, by the variable of its columns where it has two, and
         by one filter where it counts a part of the cohort. The answer is to come from the releases that the
         ledger of the cohort holds and from nothing else: the table as its file prints it, with the number
-        and the SHA-256 of its release, or the plain statement that the ledger holds no such table.
+        and the SHA-256 of its release. Where the ledger holds no such table, the answer is the plain
+        statement of that. On a server that gives tables on demand the table is asked for first, and it
+        enters the ledger when its audit passes.
         """
         try:
             levels = self._levels_of(cohort)
@@ -251,14 +259,9 @@ class Prompts:
         )
         for variable in (rows, columns, filter_variable):
             if variable is not None and variable not in levels:
-                raise _refusal(
-                    f"The cohort {cohort} has no row variable {variable!r}. Its row variables are "
-                    f"{', '.join(levels)}."
-                )
+                raise _refusal(_no_variable(cohort, variable, levels))
         if columns == rows:
-            raise _refusal(
-                f"A table has two different variables, and {rows} was given for its rows and for its columns."
-            )
+            raise _refusal(_one_variable(rows))
         if (filter_variable is None) != (filter_level is None):
             raise _refusal("A filter has a variable and a level, and one of the two was left out.")
         if filter_variable is None:
@@ -266,15 +269,9 @@ class Prompts:
             counted = "the whole cohort, so that its filter (where) is empty"
         else:
             if filter_variable in (rows, columns):
-                raise _refusal(
-                    f"The variable {filter_variable} classifies the table, so it cannot be its filter as "
-                    "well."
-                )
+                raise _refusal(_in_table(filter_variable))
             if filter_level not in levels[filter_variable]:
-                raise _refusal(
-                    f"The variable {filter_variable} of the cohort {cohort} has no level {filter_level!r}. "
-                    f"Its levels are {', '.join(levels[filter_variable])}."
-                )
+                raise _refusal(_no_level(cohort, filter_variable, filter_level, levels[filter_variable]))
             asked = f"for the patients whose {filter_variable} is {filter_level}"
             counted = (
                 f"the part of the cohort whose filter (where) holds {filter_variable} with the one level "
@@ -285,6 +282,27 @@ class Prompts:
         else:
             table, classified = f"{rows} by {columns}", f"the rows {rows} and the columns {columns}"
             turned = " A table that has the two variables the other way round holds the same counts."
+        if not self.on_demand:
+            last = (
+                "4. If no release of the ledger holds the table, say so. This server gives no table that its "
+                "ledger does not hold.",
+            )
+        else:
+            terms = [f"the rows {rows}"]
+            if columns is not None:
+                terms.append(f"the columns {columns}")
+            if filter_variable is not None:
+                terms.append(f"the filter {filter_variable} with the one level {filter_level}")
+            last = (
+                "4. If no release of the ledger holds the table, ask for it. First ask me which policy is to "
+                f"make its release, {ledger.POLICIES[0]} or {ledger.POLICIES[1]}, unless I have named one. "
+                f"Then call request_table for {cohort} with {', '.join(terms)} and that policy, and leave "
+                "the threshold out.",
+                "5. An answered request comes with the files of its release, which has entered the ledger: "
+                "give the table as in the steps 2 and 3. A refused request comes with the kind of its "
+                "refusal and with no count: say that the table was refused and of which kind, and give no "
+                "count for it.",
+            )
         return _steps(
             f"Show me a table of the cohort {cohort}: {table}, {asked}.",
             "This server tells a count of a cohort only in a release of its ledger. Answer from the audited "
@@ -297,8 +315,7 @@ class Prompts:
             "with the number and the SHA-256 of the release.",
             "3. Give a count only as a file of a release prints it. Leave a hidden count hidden, and do not "
             "estimate a count.",
-            "4. If no release of the ledger holds the table, say so. This server gives no table that its "
-            "ledger does not hold.",
+            *last,
         )
 
     # -- the lists of a server -------------------------------------------------
@@ -412,15 +429,16 @@ class Prompts:
 
 
 # ----------------------------------------------------------------------------- registration
-def register(server: MCPServer, served: Cohorts | None = None) -> Prompts:
+def register(server: MCPServer, served: Cohorts | None = None, settings: Settings | None = None) -> Prompts:
     """Add the prompts and the completion to ``server``, in a fixed order.
 
     Every server gets the prompt on the metadata. The two prompts on a cohort are added only for a server
-    that has a folder of ledgers, whose :class:`~geniekit.server.cohorts.Cohorts` is ``served``. The one
-    completion of the server answers for every argument of these prompts and for every placeholder of its
-    addresses. The :class:`Prompts` of the server is returned.
+    that has a folder of ledgers, whose :class:`~geniekit.server.cohorts.Cohorts` is ``served``. With the
+    ``settings`` of a server that gives tables on demand, the prompt for a table names the tool that asks for
+    one. The one completion of the server answers for every argument of these prompts and for every
+    placeholder of its addresses. The :class:`Prompts` of the server is returned.
     """
-    held = Prompts(served)
+    held = Prompts(served, settings)
     offered = [(compare_variable, "Compare a variable across the cohorts")]
     if served is not None:
         offered.append((held.explore_cohort, "Get to know a cohort"))

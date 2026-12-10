@@ -14,7 +14,7 @@ from .._version import __version__
 from . import cohorts, metadata, prompts, tables
 from .settings import Settings
 
-__all__ = ["INSTRUCTIONS", "NAME", "WITH_LEDGERS", "build", "instructions", "run"]
+__all__ = ["INSTRUCTIONS", "NAME", "WITH_LEDGERS", "WITH_LIMIT", "build", "instructions", "run"]
 
 #: The name under which the server presents itself to a client.
 NAME = "geniekit"
@@ -43,12 +43,24 @@ WITH_LEDGERS = (
     "/releases/ and a number it gives one release."
 )
 
+#: What a server that gives tables on demand tells in addition.
+WITH_LIMIT = (
+    "This server gives a table on demand. request_table counts one table of a cohort, makes its release "
+    "with the policy that the request names, and audits that release together with everything that the "
+    "ledger of the cohort holds. When the audit passes, the release enters the ledger and is the answer, "
+    "as its files. Otherwise the request is refused, and the answer names the kind of the refusal and no "
+    "count. A request may bring in a limited number of cells of a cohort, and list_cohorts tells that "
+    "limit."
+)
+
 
 def instructions(settings: Settings | None = None) -> str:
     """What a server with these settings tells a client about itself."""
     if settings is None or settings.ledgers is None:
         return INSTRUCTIONS
-    return f"{INSTRUCTIONS} {WITH_LEDGERS}"
+    if settings.limit is None:
+        return f"{INSTRUCTIONS} {WITH_LEDGERS}"
+    return f"{INSTRUCTIONS} {WITH_LEDGERS} {WITH_LIMIT}"
 
 
 def build(settings: Settings | None = None) -> MCPServer:
@@ -64,7 +76,7 @@ def build(settings: Settings | None = None) -> MCPServer:
     served = cohorts.register(server, settings)
     if served is not None:
         tables.register(server, settings, served)
-    prompts.register(server, served)
+    prompts.register(server, served, settings)
     return server
 
 

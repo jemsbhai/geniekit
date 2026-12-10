@@ -18,6 +18,7 @@ from functools import lru_cache
 from typing import Annotated, Any, Literal
 
 from mcp.server import MCPServer
+from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ResourceNotFoundError, ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
@@ -247,6 +248,25 @@ def _described(function: Callable[..., object]) -> str:
     """The description of a tool or a resource: its docstring, with each paragraph on one line."""
     paragraphs = inspect.cleandoc(function.__doc__ or "").split("\n\n")
     return "\n\n".join(" ".join(paragraph.split()) for paragraph in paragraphs)
+
+
+def _declared_only(ctx: Context | None, tool: Callable[..., object]) -> None:
+    """Refuse a call that gives ``tool`` an argument which it does not declare.
+
+    The SDK leaves such an argument out and calls the tool without it, so a misspelled argument would be
+    answered as if it had not been given. ``ctx`` is the context of the call, which holds the arguments as
+    they were sent. A call from Python has none, and Python itself refuses an argument that a function does
+    not take. The refusal is a ToolError in the words of the server, which name the argument and the
+    arguments that the tool declares.
+    """
+    if ctx is None:
+        return
+    declared = [name for name in inspect.signature(tool).parameters if name != "ctx"]
+    sent = (ctx.request_context.params or {}).get("arguments") or {}
+    for name in sent:
+        if name not in declared:
+            known = f"Its arguments are {', '.join(declared)}." if declared else "It takes no argument."
+            raise ToolError(f"The tool {tool.__name__} takes no argument {name!r}. {known}")
 
 
 def _label(cohort: str) -> str | None:

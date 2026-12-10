@@ -353,7 +353,11 @@ def cmd_mcp(args: argparse.Namespace) -> int:
 
     try:
         chosen = settings.Settings(
-            ledgers=args.ledgers, releases=args.releases, within=args.within, time_limit=args.time_limit
+            ledgers=args.ledgers,
+            releases=args.releases,
+            within=args.within,
+            time_limit=args.time_limit,
+            limit=args.limit,
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -561,6 +565,13 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="FOLDER",
         help="the folder that holds the release folders, each named <COHORT>_<version>; it is the setting "
         "of the holder of access, and without it the server reads no release",
+    )
+    pm.add_argument(
+        "--limit",
+        type=int,
+        metavar="CELLS",
+        help="the largest number of cells of a cohort that one request for a table may bring in; it has no "
+        "default, and without it the server gives no table on demand",
     )
     pm.add_argument(
         "--within",

@@ -9,13 +9,16 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass
-from numbers import Real
+from numbers import Integral, Real
 from pathlib import Path
 
 __all__ = ["Settings"]
 
 # how a message names the folder of a setting
 _FOLDERS = {"ledgers": "the folder of the ledgers", "releases": "the folder of the releases"}
+
+# how a message names the limit of a request for a table
+_LIMIT = "the limit of a request for a table"
 
 # how a message names a time of an audit
 _TIMES = {
@@ -42,16 +45,21 @@ class Settings:
     its time has passed is left open, and its verdict is then unsettled. Both have a value where the operator
     gives none: 60 seconds and 10 seconds.
 
+    ``limit`` is the largest number of cells of a cohort that one request for a table may bring in. It has no
+    value where the operator gives none, and a server without it gives no table on demand. A table is given
+    through the ledger of its cohort, so the limit is given only together with ``ledgers``.
+
     Each of the two folders is the path of a folder that exists, and is held as a :class:`~pathlib.Path`.
-    Each of the two times is a positive number, and is held as a float. A setting that cannot stand raises a
-    ValueError. Each further setting comes with the part of the server that uses it, as a field that is given
-    by name.
+    Each of the two times is a positive number, and is held as a float. The limit is a whole number from 1
+    on, and is held as an int. A setting that cannot stand raises a ValueError. Each further setting comes
+    with the part of the server that uses it, as a field that is given by name.
     """
 
     ledgers: Path | None = None
     releases: Path | None = None
     within: float = 60.0
     time_limit: float = 10.0
+    limit: int | None = None
 
     def __post_init__(self) -> None:
         for name, words in _FOLDERS.items():
@@ -80,3 +88,14 @@ class Settings:
             if not (math.isfinite(seconds) and seconds > 0):
                 raise ValueError(f"{words}, {given}, is not a positive number of seconds")
             object.__setattr__(self, name, seconds)
+        if self.limit is not None:
+            if isinstance(self.limit, bool) or not isinstance(self.limit, Integral):
+                raise TypeError(f"limit must be a whole number of cells, not {type(self.limit).__name__}")
+            if self.limit < 1:
+                raise ValueError(f"{_LIMIT}, {self.limit}, is not a whole number of cells from 1 on")
+            if self.ledgers is None:
+                raise ValueError(
+                    f"{_LIMIT} is given without {_FOLDERS['ledgers']}, and a table is given only through a "
+                    "ledger"
+                )
+            object.__setattr__(self, "limit", int(self.limit))

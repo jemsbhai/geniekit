@@ -322,6 +322,7 @@ async def test_the_cohorts_are_those_that_have_a_ledger(tmp_path):
     async with serving(ledgers=ledgers) as client:
         # by hand: the threshold of the command, the size of the name, and the 1485 patients of the registry
         assert await answer(client, "list_cohorts") == {
+            "limit": None,
             "cohorts": [
                 {
                     "cohort": PUBLIC,
@@ -343,7 +344,7 @@ async def test_the_cohorts_are_those_that_have_a_ledger(tmp_path):
                     "cohort_size": 60,
                     "releases": 0,
                 },
-            ]
+            ],
         }
         # a ledger that is made while the server runs is listed at the next question, and so is a release
         # that enters a ledger
@@ -410,7 +411,7 @@ async def test_what_is_no_cohort_of_the_server_is_refused_in_its_words(tmp_path)
     ledgers.mkdir()
     make(tmp_path / "elsewhere", MADE)  # a ledger outside the folder of the ledgers
     async with serving(ledgers=ledgers) as client:
-        assert await answer(client, "list_cohorts") == {"cohorts": []}
+        assert await answer(client, "list_cohorts") == {"limit": None, "cohorts": []}
         outside = tmp_path / "elsewhere" / MADE
         for name in ("nothing", MADE, f"../elsewhere/{MADE}", str(outside), "", "."):
             words = await refusal(client, "describe_cohort", cohort=name)

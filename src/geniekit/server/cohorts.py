@@ -111,8 +111,15 @@ class ListedCohort(BaseModel):
 
 
 class ServedCohorts(BaseModel):
-    """The cohorts that have a ledger."""
+    """The cohorts that have a ledger, and the limit of a request for a table."""
 
+    limit: int | None = Field(
+        description=(
+            "Largest number of cells of a cohort that one request for a table may bring in: the product of "
+            "the numbers of levels of the variables that the request names, the level Missing included. A "
+            "server that gives no table on demand has none."
+        )
+    )
     cohorts: list[ListedCohort] = Field(description="The cohorts, in the order of their names.")
 
 
@@ -366,8 +373,12 @@ class Cohorts:
 
         The published size of a cohort is the only number about its patients here. Every other count of a
         cohort is told in a release of its ledger and nowhere else.
+
+        With the cohorts comes the limit of a request for a table, where the server gives tables on demand:
+        the largest number of cells of a cohort that one request may bring in. It is a setting of the server
+        and says nothing about a cohort.
         """
-        return ServedCohorts(cohorts=[self._listed(name) for name in self.names()])
+        return ServedCohorts(limit=self.settings.limit, cohorts=[self._listed(name) for name in self.names()])
 
     def describe_cohort(
         self, cohort: Annotated[str, Field(description="Name of a cohort, as list_cohorts gives it.")]

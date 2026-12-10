@@ -10,23 +10,36 @@ for them, so a reader can compare what was received with the ledger.
 Every count that a server tells about a cohort is in these files. The list of the releases, the audit of a
 ledger and the words of a refusal hold no count and no key of one. Of the audit of a ledger the server tells
 the verdict and nothing else, because an audit names the counts that fail.
+
+A server whose operator set a limit also gives a table on demand. A request names a cohort, one or two of its
+row variables, filters on levels of further ones, and a policy. Its table is counted, the policy makes its
+release with everything that the ledger holds standing, and the release enters the ledger only when the audit
+of all of them, held together, passes. The answer is then that release, as its files. A request whose audit
+fails or is not settled in time is refused, and so is one that would bring in more cells of the cohort than
+the limit allows. A refusal names its kind and the terms of the request, and nothing that depends on the data.
 """
 
 from __future__ import annotations
 
 import re
-from typing import Annotated
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Annotated, Literal
 
 from mcp.server import MCPServer
+from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ResourceNotFoundError, ToolError
+from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
-from ..aggregate import ledger, release
+from ..aggregate import ledger, model, release
 from .cohorts import IN_USE, NOT_MADE, WAIT, Cohorts, RefusedError
-from .metadata import ANNOTATIONS, _described
+from .metadata import ANNOTATIONS, _declared_only, _described
 from .settings import Settings
 
 __all__ = [
+    "ENTERS",
+    "REFUSALS",
     "RELEASE",
     "RELEASES",
     "VERDICTS",
@@ -35,6 +48,7 @@ __all__ = [
     "LedgerAudit",
     "ListedRelease",
     "ListedTable",
+    "RequestedTable",
     "Tables",
     "register",
 ]
@@ -47,11 +61,71 @@ RELEASE = "geniekit://cohorts/{cohort}/releases/{number}"
 #: The verdicts of an audit, as the package names them.
 VERDICTS = ("pass", "fail", "unsettled")
 
+#: The kinds of refusal of a request for a table: the audit of its release with everything that the ledger
+#: holds fails, that audit is not settled in time, or the request is too large for the limit of the server.
+REFUSALS = ("fail", "unsettled", "too_large")
+
+#: What the tool that asks for a table declares about itself: it enters a release in a ledger and removes
+#: nothing, a second call enters a second release, and it reaches nothing outside the server.
+ENTERS = ToolAnnotations(
+    read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False
+)
+
 # the number of a release in an address: written in one way, and no larger than a ledger can number
 _NUMBER = re.compile(r"[1-9][0-9]{0,5}\Z")
 
 #: The argument that names a cohort of the server.
 Name = Annotated[str, Field(description="Name of a cohort, as list_cohorts gives it.")]
+
+#: The arguments of a request for a table.
+Rows = Annotated[
+    str,
+    Field(
+        description=(
+            "Variable that classifies the rows: a row variable of the cohort, as describe_cohort gives it."
+        )
+    ),
+]
+Columns = Annotated[
+    str | None,
+    Field(
+        description=(
+            "Variable that classifies the columns: another row variable of the cohort. Left out, the table "
+            "has rows alone."
+        )
+    ),
+]
+Filters = Annotated[
+    dict[str, list[str]] | None,
+    Field(
+        description=(
+            "The part of the cohort that the table counts: each filter variable with its chosen levels. A "
+            "filter variable is a row variable of the cohort that does not classify the table. Its chosen "
+            "levels are at least one of its levels and not all of them, each once. Left out, the table "
+            "counts the whole cohort."
+        )
+    ),
+]
+Policy = Annotated[
+    Literal[ledger.POLICIES],
+    Field(
+        description=(
+            f"Policy that makes the release. {ledger.POLICIES[0]} hides the small counts, and "
+            f"{ledger.POLICIES[1]} rounds the counts and leaves the small ones out. Each then takes further "
+            "counts away until the release passes its audit together with everything that the ledger "
+            "holds. A request has to name its policy."
+        )
+    ),
+]
+Threshold = Annotated[
+    int | None,
+    Field(
+        description=(
+            "Threshold k of the request. It can be left out. A request that names it has to name the "
+            "threshold of the ledger of the cohort, which list_cohorts gives."
+        )
+    ),
+]
 
 
 # ----------------------------------------------------------------------------- what the tools give
@@ -129,6 +203,52 @@ class LedgerAudit(BaseModel):
     releases: int = Field(description="Number of releases that were audited together.")
 
 
+class RequestedTable(BaseModel):
+    """What a request for a table is answered with: its release as the ledger entered it, or a refusal."""
+
+    cohort: str = Field(description="Name of the cohort, which is the name of its ledger folder.")
+    rows: str = Field(description="Variable that classifies the rows, as the request named it.")
+    columns: str | None = Field(description="Variable that classifies the columns. A one-way table has none.")
+    filters: dict[str, list[str]] = Field(
+        description=(
+            "The filters of the request: each filter variable, in the order of the names, with its chosen "
+            "levels in the order in which the cohort lists them. It is empty for the whole cohort."
+        )
+    )
+    policy: str = Field(description="Policy that the request named.")
+    threshold: int = Field(description="Threshold k of the ledger, at which the request was taken.")
+    verdict: str | None = Field(
+        description=(
+            f"Verdict of the audit of the release together with everything that the ledger held: "
+            f"{VERDICTS[0]} for an answered request, {VERDICTS[1]} or {VERDICTS[2]} for a refused one. A "
+            "request that is too large is not audited and has none."
+        )
+    )
+    refusal: str | None = Field(
+        description=(
+            f"Kind of the refusal: {REFUSALS[0]} where the audit fails, {REFUSALS[1]} where it was not "
+            f"settled in the time that the operator of the server allows, and {REFUSALS[2]} where the "
+            "request would bring in more cells of the cohort than the limit that list_cohorts gives. An "
+            "answered request has none."
+        )
+    )
+    number: int | None = Field(
+        description="Number under which the ledger holds the release. A refused request has none."
+    )
+    sha256: str | None = Field(
+        description=(
+            "SHA-256 that the ledger records for the release, taken as get_audited_release says. A refused "
+            "request has none."
+        )
+    )
+    files: dict[str, str] | None = Field(
+        description=(
+            "The text of each file of the release under its path in the release folder: release.json and "
+            "tables/<name>.csv. A refused request has none."
+        )
+    )
+
+
 # ----------------------------------------------------------------------------- helpers
 def _entry(number: int, sha256: str, made: release.Release) -> ListedRelease:
     """One release of a ledger as the list gives it: what its log declares, and no count."""
@@ -162,12 +282,87 @@ def _no_release(name: str, number: object, held: int) -> str:
     return f"The ledger of the cohort {name} has no release {number}. {known}"
 
 
+def _no_variable(cohort: str, variable: str, known: Mapping[str, object]) -> str:
+    """The words of the server for a variable that is no row variable of a cohort."""
+    return f"The cohort {cohort} has no row variable {variable!r}. Its row variables are {', '.join(known)}."
+
+
+def _one_variable(rows: str) -> str:
+    """The words of the server for a table whose rows and columns name the same variable."""
+    return f"A table has two different variables, and {rows} was given for its rows and for its columns."
+
+
+def _in_table(variable: str) -> str:
+    """The words of the server for a filter variable that classifies the table as well."""
+    return f"The variable {variable} classifies the table, so it cannot be its filter as well."
+
+
+def _no_level(cohort: str, variable: str, level: str, known: Sequence[str]) -> str:
+    """The words of the server for a level that a row variable of a cohort does not have."""
+    return (
+        f"The variable {variable} of the cohort {cohort} has no level {level!r}. Its levels are "
+        f"{', '.join(known)}."
+    )
+
+
+def _asked(
+    cohort: str,
+    levels: Mapping[str, Sequence[str]],
+    rows: str,
+    columns: str | None,
+    filters: Mapping[str, Sequence[str]],
+) -> dict[str, list[str]]:
+    """Check the terms of a request against the row variables of a cohort, and give its filters.
+
+    ``levels`` holds the row variables of the cohort, each with its levels, as the server tells them. Every
+    variable of the request has to be one of them, and every chosen level a level of its variable. The
+    filters come back with their variables in the order of the names and the chosen levels in the order of
+    the cohort. What the cohort does not have, and a request that names no table of it, raises a
+    :class:`RefusedError` in the words of the server, which are made of the terms of the request and of this
+    list alone.
+    """
+    for variable in (rows, columns, *filters):
+        if variable is not None and variable not in levels:
+            raise RefusedError(_no_variable(cohort, variable, levels))
+    if columns == rows:
+        raise RefusedError(_one_variable(rows))
+    where = {}
+    for variable in sorted(filters):
+        chosen, known = list(filters[variable]), levels[variable]
+        if variable in (rows, columns):
+            raise RefusedError(_in_table(variable))
+        for level in chosen:
+            if level not in known:
+                raise RefusedError(_no_level(cohort, variable, level, known))
+            if chosen.count(level) > 1:
+                raise RefusedError(f"The filter on {variable} names its level {level} more than once.")
+        if not 0 < len(chosen) < len(known):
+            raise RefusedError(
+                f"The filter on {variable} names {'every' if chosen else 'no'} level of the variable. A "
+                "filter names at least one level of its variable and not all of them."
+            )
+        where[variable] = [level for level in known if level in chosen]
+    return where
+
+
+def _entered(folder: Path, number: int) -> dict[str, bytes]:
+    """The files of a release that has entered a ledger: the bytes of each under its path in its folder.
+
+    A release that the index of a ledger names is never written again, so its files are read without the lock
+    of the ledger. An answered request then does not wait behind the next request for the same ledger.
+    """
+    root = folder / ledger.RELEASES / f"{number:06d}"
+    found = {path.relative_to(root).as_posix(): path for path in root.rglob("*") if path.is_file()}
+    return {name: found[name].read_bytes() for name in sorted(found)}
+
+
 # ----------------------------------------------------------------------------- the tables of a server
 class Tables:
     """The tables of one server: the releases that the ledgers of its cohorts hold.
 
     A ledger is read anew for every question, under its lock, so a release that entered it while the server
-    runs is told from the next question on. Nothing is kept between two questions, and nothing is written.
+    runs is told from the next question on. Nothing is kept between two questions. Nothing is written but the
+    release of an answered request for a table, which the ledger of its cohort enters.
     """
 
     def __init__(self, settings: Settings, served: Cohorts) -> None:
@@ -220,6 +415,71 @@ class Tables:
             threshold=held.k,
             cohort_size=held.cohort_size,
             releases=len(held.releases),
+        )
+
+    def _request(
+        self,
+        name: str,
+        rows: str,
+        columns: str | None,
+        filters: Mapping[str, Sequence[str]],
+        policy: str,
+        threshold: int | None,
+    ) -> RequestedTable:
+        """Put one request for a table through the ledger of a served cohort, and give what it is answered.
+
+        A cohort that is not served, a variable or a level that it does not have, and another threshold than
+        that of its ledger raise a :class:`RefusedError` before anything is counted. Of the answer of the
+        ledger the release of an answered request is passed on, or the verdict of a refused one, and nothing
+        else.
+        """
+        if self.settings.limit is None:
+            raise ValueError("a server without a limit gives no table on demand")
+        described = self.cohorts._describe(name)
+        levels = {each.name: each.levels for each in described.variables}
+        where = _asked(name, levels, rows, columns, filters)
+        if threshold is not None and threshold != described.threshold:
+            raise RefusedError(
+                f"The ledger of the cohort {name} has the threshold {described.threshold}, and the request "
+                f"names {threshold}. A request names the threshold of the ledger or leaves it out."
+            )
+        asked = {
+            "cohort": name,
+            "rows": rows,
+            "columns": columns,
+            "filters": where,
+            "policy": policy,
+            "threshold": described.threshold,
+        }
+        nothing = {"number": None, "sha256": None, "files": None}
+        try:
+            truth = model.request(
+                self.cohorts.patients(name),
+                rows,
+                columns,
+                limit=self.settings.limit,
+                cohort=name,
+                filters=where or None,
+            )
+        except model.LimitError:
+            return RequestedTable(**asked, verdict=None, refusal=REFUSALS[2], **nothing)
+        folder = self.settings.ledgers / name
+        try:
+            answer = ledger.add(
+                folder, truth, policy, time_limit=self.settings.time_limit, within=self.settings.within
+            )
+        except (ledger.LedgerError, OSError):
+            raise RefusedError(f"The cohort {name} is not served. {NOT_MADE}") from None
+        if answer.number is None:
+            return RequestedTable(**asked, verdict=answer.verdict, refusal=answer.verdict, **nothing)
+        files = _entered(folder, answer.number)
+        return RequestedTable(
+            **asked,
+            verdict=answer.verdict,
+            refusal=None,
+            number=answer.number,
+            sha256=ledger.digest(files),
+            files={path: data.decode("utf-8") for path, data in files.items()},
         )
 
     # -- the tools -------------------------------------------------------------
@@ -288,6 +548,43 @@ class Tables:
         except RefusedError as refused:
             raise ToolError(str(refused)) from None
 
+    def request_table(
+        self,
+        cohort: Name,
+        rows: Rows,
+        columns: Columns = None,
+        filters: Filters = None,
+        *,
+        policy: Policy,
+        threshold: Threshold = None,
+        ctx: Context | None = None,
+    ) -> RequestedTable:
+        """Ask for a table of a cohort that its ledger does not hold yet, and get its release or a refusal.
+
+        The request names one or two row variables of the cohort, and filters where the table is to count a
+        part of the cohort. The table is counted, and the policy makes its release so that it passes the
+        audit together with everything that the ledger of the cohort holds. When that audit passes, the
+        release enters the ledger and is the answer: its files as get_audited_release gives them, with its
+        number in the ledger and its SHA-256. A hidden count is printed as the marker that the log
+        release.json names. A pass is a statement about a reader who holds every release of the ledger. It
+        is no guarantee of privacy.
+
+        A request is refused where the audit fails, where it is not settled in the time that the operator of
+        the server allows, and where the request would bring in more cells of the cohort than the limit that
+        list_cohorts gives. A refusal names its kind and repeats the terms of the request. It holds no
+        count, and the ledger stays as it was.
+
+        A cohort that is not served, a variable or a level that the cohort does not have, another threshold
+        than that of its ledger, and an argument that this tool does not declare are errors in the words of
+        the server, and nothing is counted for them. Every answered request enters a release, also when the
+        ledger holds the same table already: look in list_audited_releases first.
+        """
+        _declared_only(ctx, self.request_table)
+        try:
+            return self._request(cohort, rows, columns, filters or {}, policy, threshold)
+        except RefusedError as refused:
+            raise ToolError(str(refused)) from None
+
     # -- the resources ---------------------------------------------------------
     def releases_of(self, cohort: str) -> AuditedReleases:
         """The releases that the ledger of one cohort holds, each by what its log declares.
@@ -319,8 +616,9 @@ def register(server: MCPServer, settings: Settings, served: Cohorts) -> Tables:
     """Add the tools and the resources of this module to ``server``, in a fixed order.
 
     They read the ledgers of the cohorts that the server serves, so ``served`` is the
-    :class:`~geniekit.server.cohorts.Cohorts` of a server that has a folder of ledgers. The
-    :class:`Tables` of the server is returned.
+    :class:`~geniekit.server.cohorts.Cohorts` of a server that has a folder of ledgers. The tool that asks
+    for a table is added only where the limit of a request was set. The :class:`Tables` of the server is
+    returned.
     """
     held = Tables(settings, served)
     tools = (
@@ -330,6 +628,13 @@ def register(server: MCPServer, settings: Settings, served: Cohorts) -> Tables:
     )
     for tool, title in tools:
         server.add_tool(tool, title=title, description=_described(tool), annotations=ANNOTATIONS)
+    if settings.limit is not None:
+        server.add_tool(
+            held.request_table,
+            title="Ask for a table of a cohort",
+            description=_described(held.request_table),
+            annotations=ENTERS,
+        )
     resources = (
         (held.releases_of, RELEASES, "releases", "Releases of a cohort"),
         (held.release_of, RELEASE, "release", "One release of a cohort: its files"),
