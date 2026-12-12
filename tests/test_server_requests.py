@@ -453,7 +453,8 @@ async def test_a_request_that_is_too_large_is_refused_and_the_refusal_tells_no_l
     async with serving(ledgers=tmp_path, limit=12, within=30.0, time_limit=2.5) as client:
         told = await answer(client, "request_table", **asked)
         assert (told["verdict"], told["refusal"]) == ("unsettled", "unsettled")
-        assert reached[1:] == [{"time_limit": 2.5, "within": 30.0}]
+        assert reached[1:] == [{"time_limit": 2.5, "within": 30.0, "solver": reached[1]["solver"]}]
+        assert callable(reached[1]["solver"])
         # two filters: their variables come back in the order of the names, each with its levels in the
         # order of the cohort (by hand: 2 sexes, 3 institutions and 2 stages are 12 cells as well)
         both = {"stage_dx": ["Stage IV"], "institution": ["VICC", "DFCI"]}

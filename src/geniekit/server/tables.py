@@ -17,32 +17,45 @@ release with everything that the ledger holds standing, and the release enters t
 of all of them, held together, passes. The answer is then that release, as its files. A request whose audit
 fails or is not settled in time is refused, and so is one that would bring in more cells of the cohort than
 the limit allows. A refusal names its kind and the terms of the request, and nothing that depends on the data.
+
+The audit of a ledger and a request for a table can take a while. Their work is done in a worker thread, and
+the server answers other calls meanwhile. A caller that asked for progress is told every :data:`INTERVAL`
+seconds how much time has passed since its call, and nothing else: a report is tied to no step of the work,
+because the steps of an audit depend on the data. A caller that gives up stops the work at the next question
+that the audit puts to its solver. From there on no question is put, and the audit is left open, as the
+package leaves one whose time has passed, so nothing enters the ledger for such a call. A request that puts
+no further question runs to its end, and its release is then in the ledger although no one received it.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, TypeVar
 
+import anyio
+from anyio import from_thread, lowlevel, to_thread
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ResourceNotFoundError, ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
-from ..aggregate import ledger, model, release
+from ..aggregate import audit, ledger, model, release
 from .cohorts import IN_USE, NOT_MADE, WAIT, Cohorts, RefusedError
 from .metadata import ANNOTATIONS, _declared_only, _described
 from .settings import Settings
 
 __all__ = [
     "ENTERS",
+    "INTERVAL",
     "REFUSALS",
     "RELEASE",
     "RELEASES",
     "VERDICTS",
+    "WORKING",
     "AuditedRelease",
     "AuditedReleases",
     "LedgerAudit",
@@ -71,8 +84,19 @@ ENTERS = ToolAnnotations(
     read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False
 )
 
+#: Seconds between two reports of progress to a caller that asked for them. The first report comes after as
+#: long, so a call that is answered sooner sends none.
+INTERVAL = 1.0
+
+#: What a report of progress says, in fixed words. Its value is the time in seconds since the call, which is
+#: the number of the report times the interval, and it has no total.
+WORKING = "The server is working on this call. The value is the time in seconds since the call came in."
+
 # the number of a release in an address: written in one way, and no larger than a ledger can number
 _NUMBER = re.compile(r"[1-9][0-9]{0,5}\Z")
+
+# what the work of a call gives back
+_Told = TypeVar("_Told")
 
 #: The argument that names a cohort of the server.
 Name = Annotated[str, Field(description="Name of a cohort, as list_cohorts gives it.")]
@@ -356,6 +380,76 @@ def _entered(folder: Path, number: int) -> dict[str, bytes]:
     return {name: found[name].read_bytes() for name in sorted(found)}
 
 
+def _solver(given_up: Callable[[], bool] | None) -> audit.Solver:
+    """The solver of one call: that of the package, until the caller of the call has given up.
+
+    From then on it puts no question to the solver of the package and answers each as one that was not
+    settled in its time. An audit whose questions are answered so is left open, which is how the package
+    stops one whose time has passed, and nothing is entered in a ledger for it. ``given_up`` says whether the
+    caller has given up. A call from Python has no caller who could, and gives None.
+
+    The solver of the package is looked up at every question, in the ledger module, where a ledger takes it
+    for a request that has a time.
+    """
+
+    def answer(program: audit.Program, time_limit: float | None) -> tuple[str, Sequence[float] | None]:
+        if given_up is not None and given_up():
+            return audit.LIMIT, None
+        return ledger.highs(program, time_limit)
+
+    return answer
+
+
+async def _timed(ctx: Context | None, work: Callable[[Callable[[], bool]], _Told]) -> _Told:
+    """Do the work of one call in a worker thread, and tell its caller meanwhile how much time has passed.
+
+    ``work`` is not async. It is given a function that says whether the caller has given up, and what it
+    returns is the answer of the call. ``ctx`` is the context of the call, and a call from Python has none.
+
+    While the work runs, a caller that asked for progress gets a report every :data:`INTERVAL` seconds. Its
+    value is the time in seconds since the call, taken as the number of the report times the interval, it
+    has no total, and its message is :data:`WORKING`. So a report holds nothing that depends on the work,
+    and it is tied to no step of the work, since the steps of an audit depend on the data. No report follows
+    the answer.
+
+    A caller gives up by canceling its call. The work is not interrupted: it learns of it where it asks, and
+    is to end soon after. What it returns then reaches no one, and the call ends as a canceled one. What it
+    raises is raised here as for any other call.
+    """
+    gone = anyio.get_cancelled_exc_class()
+    started = anyio.current_time()
+
+    def given_up() -> bool:
+        try:
+            from_thread.check_cancelled()
+        except gone:
+            return True
+        return False
+
+    async def report(to: Context) -> None:
+        count = 0
+        while True:
+            count += 1
+            await anyio.sleep_until(started + count * INTERVAL)
+            await to.report_progress(count * INTERVAL, message=WORKING)
+
+    failed: Exception | None = None
+    async with anyio.create_task_group() as reports:
+        if ctx is not None:
+            reports.start_soon(report, ctx)
+        try:
+            told = await to_thread.run_sync(work, given_up)
+        except Exception as error:
+            # carried out of the task group, which would hand it on inside a group of exceptions
+            failed = error
+        reports.cancel_scope.cancel()
+    if failed is not None:
+        raise failed
+    # what the work returned for a caller that has given up reaches no one: the call ends as a canceled one
+    await lowlevel.checkpoint_if_cancelled()
+    return told
+
+
 # ----------------------------------------------------------------------------- the tables of a server
 class Tables:
     """The tables of one server: the releases that the ledgers of its cohorts hold.
@@ -396,15 +490,21 @@ class Tables:
             raise RefusedError(f"The cohort {name} is not served. {NOT_MADE}") from None
         return AuditedRelease(cohort=name, number=number, sha256=ledger.digest(files), files=texts)
 
-    def _audit(self, name: str) -> LedgerAudit:
-        """The verdict on everything that the ledger of a served cohort holds, and no more of the audit."""
+    def _audit(self, name: str, given_up: Callable[[], bool] | None = None) -> LedgerAudit:
+        """The verdict on everything that the ledger of a served cohort holds, and no more of the audit.
+
+        ``given_up`` says whether the caller has given up. From then on the audit puts no further question
+        to its solver, and it is left open.
+        """
         held = self.cohorts.held(name)
         if not held.releases:
             raise RefusedError(
                 f"The ledger of the cohort {name} holds no release, so there is nothing to audit."
             )
         try:
-            report = held.audit(time_limit=self.settings.time_limit, within=self.settings.within)
+            report = held.audit(
+                time_limit=self.settings.time_limit, within=self.settings.within, solver=_solver(given_up)
+            )
         except release.FormatError:
             raise RefusedError(
                 f"The releases of the cohort {name} cannot be held together, so they are not audited."
@@ -425,6 +525,7 @@ class Tables:
         filters: Mapping[str, Sequence[str]],
         policy: str,
         threshold: int | None,
+        given_up: Callable[[], bool] | None = None,
     ) -> RequestedTable:
         """Put one request for a table through the ledger of a served cohort, and give what it is answered.
 
@@ -432,6 +533,11 @@ class Tables:
         that of its ledger raise a :class:`RefusedError` before anything is counted. Of the answer of the
         ledger the release of an answered request is passed on, or the verdict of a refused one, and nothing
         else.
+
+        ``given_up`` says whether the caller has given up. A request whose caller has given up when its
+        table is counted is left open, and the ledger is not asked. After that the audit of the request puts
+        no further question to its solver once the caller has given up, and it is left open as well. A
+        request that puts no further question runs to its end, and its release enters the ledger.
         """
         if self.settings.limit is None:
             raise ValueError("a server without a limit gives no table on demand")
@@ -463,10 +569,17 @@ class Tables:
             )
         except model.LimitError:
             return RequestedTable(**asked, verdict=None, refusal=REFUSALS[2], **nothing)
+        if given_up is not None and given_up():
+            return RequestedTable(**asked, verdict=VERDICTS[2], refusal=REFUSALS[1], **nothing)
         folder = self.settings.ledgers / name
         try:
             answer = ledger.add(
-                folder, truth, policy, time_limit=self.settings.time_limit, within=self.settings.within
+                folder,
+                truth,
+                policy,
+                time_limit=self.settings.time_limit,
+                within=self.settings.within,
+                solver=_solver(given_up),
             )
         except (ledger.LedgerError, OSError):
             raise RefusedError(f"The cohort {name} is not served. {NOT_MADE}") from None
@@ -529,7 +642,7 @@ class Tables:
         except RefusedError as refused:
             raise ToolError(str(refused)) from None
 
-    def audit_cohort(self, cohort: Name) -> LedgerAudit:
+    async def audit_cohort(self, cohort: Name, ctx: Context | None = None) -> LedgerAudit:
         """Audit everything that the ledger of a cohort holds, held together, and give the verdict.
 
         The audit works out what a reader who holds every release of the ledger can tell about each count,
@@ -542,13 +655,17 @@ class Tables:
         Of the audit the answer holds the verdict and nothing else. Beside it are the cohort, the threshold,
         the published size and the number of releases that were audited. No count is named. Nothing is
         written, and the ledger stays as it is.
+
+        An audit can take a while. A caller that asked for progress is told from time to time how many
+        seconds have passed since its call, and nothing else. A caller that gives up stops the audit: no
+        further question is put to its solver.
         """
         try:
-            return self._audit(cohort)
+            return await _timed(ctx, partial(self._audit, cohort))
         except RefusedError as refused:
             raise ToolError(str(refused)) from None
 
-    def request_table(
+    async def request_table(
         self,
         cohort: Name,
         rows: Rows,
@@ -578,10 +695,17 @@ class Tables:
         than that of its ledger, and an argument that this tool does not declare are errors in the words of
         the server, and nothing is counted for them. Every answered request enters a release, also when the
         ledger holds the same table already: look in list_audited_releases first.
+
+        A request can take a while. A caller that asked for progress is told from time to time how many
+        seconds have passed since its call, and nothing else. A caller that gives up stops the request at
+        the next question that its audit puts to the solver: the request is then left open, and nothing
+        enters the ledger for it. A request that puts no further question runs to its end, so its release
+        can be in the ledger although no one received it: look in list_audited_releases before asking again.
         """
         _declared_only(ctx, self.request_table)
         try:
-            return self._request(cohort, rows, columns, filters or {}, policy, threshold)
+            work = partial(self._request, cohort, rows, columns, filters or {}, policy, threshold)
+            return await _timed(ctx, work)
         except RefusedError as refused:
             raise ToolError(str(refused)) from None
 
