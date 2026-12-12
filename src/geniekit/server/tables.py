@@ -601,6 +601,7 @@ class Tables:
         cohort: Name,
         limit: Annotated[int, Field(ge=1, le=500, description="Largest number of releases to list.")] = 50,
         offset: Annotated[int, Field(ge=0, description="Number of releases to pass over.")] = 0,
+        ctx: Context | None = None,
     ) -> AuditedReleases:
         """List the releases that the ledger of a cohort holds.
 
@@ -613,6 +614,7 @@ class Tables:
         The list holds no count. The counts of a release are in its files, which get_audited_release gives.
         The releases come a part at a time: ask again with a higher offset for the next part.
         """
+        _declared_only(ctx, self.list_audited_releases)
         try:
             return self._list(cohort, limit, offset)
         except RefusedError as refused:
@@ -624,6 +626,7 @@ class Tables:
         number: Annotated[
             int, Field(ge=1, description="Number of the release, as list_audited_releases gives it.")
         ],
+        ctx: Context | None = None,
     ) -> AuditedRelease:
         """Give one release of a cohort as the files that its ledger holds.
 
@@ -637,6 +640,7 @@ class Tables:
         that the files can be compared with the ledger. Every count that this server tells about a cohort is
         in such files.
         """
+        _declared_only(ctx, self.get_audited_release)
         try:
             return self._one(cohort, number)
         except RefusedError as refused:
@@ -660,6 +664,7 @@ class Tables:
         seconds have passed since its call, and nothing else. A caller that gives up stops the audit: no
         further question is put to its solver.
         """
+        _declared_only(ctx, self.audit_cohort)
         try:
             return await _timed(ctx, partial(self._audit, cohort))
         except RefusedError as refused:

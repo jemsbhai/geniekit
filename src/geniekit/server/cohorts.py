@@ -25,13 +25,14 @@ from typing import Annotated
 
 import pandas as pd
 from mcp.server import MCPServer
+from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ResourceNotFoundError, ToolError
 from pydantic import BaseModel, Field
 
 from .. import aggregate, harmonize, io, releases, synthetic
 from ..aggregate import ledger, model
 from ..io.cohort import CLINICAL_TABLES, GENOMIC_TABLES
-from .metadata import ANNOTATIONS, _described, _label, _unknown_cohort
+from .metadata import ANNOTATIONS, _declared_only, _described, _label, _unknown_cohort
 from .settings import Settings
 
 __all__ = [
@@ -164,6 +165,7 @@ def summarize_synthetic_cohort(
     seed: Annotated[
         int, Field(ge=0, description="Seed of the generator. The same seed gives the same cohort.")
     ] = 0,
+    ctx: Context | None = None,
 ) -> SyntheticCohort:
     """Say what a synthetic cohort is made of, without a count.
 
@@ -176,6 +178,7 @@ def summarize_synthetic_cohort(
     only in a release of its ledger, and a synthetic cohort is held to the same rule. No cohort is generated
     for this answer.
     """
+    _declared_only(ctx, summarize_synthetic_cohort)
     label = _label(cohort)
     if label is None:
         raise ToolError(_unknown_cohort(cohort))
@@ -363,7 +366,7 @@ class Cohorts:
         )
 
     # -- the tools and the resources -------------------------------------------
-    def list_cohorts(self) -> ServedCohorts:
+    def list_cohorts(self, ctx: Context | None = None) -> ServedCohorts:
         """List the cohorts that this server holds a ledger for.
 
         A ledger keeps every release that was given out for a cohort, and everything in it is audited
@@ -378,10 +381,13 @@ class Cohorts:
         the largest number of cells of a cohort that one request may bring in. It is a setting of the server
         and says nothing about a cohort.
         """
+        _declared_only(ctx, self.list_cohorts)
         return ServedCohorts(limit=self.settings.limit, cohorts=[self._listed(name) for name in self.names()])
 
     def describe_cohort(
-        self, cohort: Annotated[str, Field(description="Name of a cohort, as list_cohorts gives it.")]
+        self,
+        cohort: Annotated[str, Field(description="Name of a cohort, as list_cohorts gives it.")],
+        ctx: Context | None = None,
     ) -> CohortDescription:
         """Give the row variables of one cohort and their levels, without a count.
 
@@ -392,10 +398,19 @@ class Cohorts:
         No count is given. A count of the cohort is told only in a release of its ledger. The first question
         about a cohort builds its table of patients, which takes some seconds.
         """
+        _declared_only(ctx, self.describe_cohort)
         try:
             return self._describe(cohort)
         except RefusedError as refused:
             raise ToolError(str(refused)) from None
+
+    def cohorts(self) -> ServedCohorts:
+        """The cohorts that this server holds a ledger for, and the limit of a request for a table.
+
+        It holds what the tool list_cohorts gives. The published size of a cohort is the only number about
+        its patients here.
+        """
+        return self.list_cohorts()
 
     def cohort(self, cohort: str) -> CohortDescription:
         """One cohort of the server: the threshold of its ledger, and its row variables with their levels.
@@ -431,7 +446,7 @@ def register(server: MCPServer, settings: Settings) -> Cohorts | None:
     for tool, title in tools:
         server.add_tool(tool, title=title, description=_described(tool), annotations=ANNOTATIONS)
     resources = (
-        (held.list_cohorts, COHORTS, "cohorts", "Cohorts of the server"),
+        (held.cohorts, COHORTS, "cohorts", "Cohorts of the server"),
         (held.cohort, COHORT, "cohort", "One cohort: its row variables and their levels"),
     )
     for function, address, name, title in resources:

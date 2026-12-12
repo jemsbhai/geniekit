@@ -6,6 +6,11 @@ generated or read for them, so they need no setting and every server offers them
 
 A tool is called by a model and takes arguments. A resource is read by the application under an address
 that starts with ``geniekit://``, and gives the same metadata in larger pieces.
+
+A tool takes the arguments that it declares and refuses any other in the words of the server. The SDK would
+leave such an argument out, and a misspelled argument would be answered as if it had not been given. Every
+tool of the server does so through :func:`_declared_only`, with the context of its call, which is no
+argument of the tool and is left out by a call from Python.
 """
 
 from __future__ import annotations
@@ -377,7 +382,7 @@ def _rule(rule: harmonize.Rule) -> CrosswalkRule:
 
 
 # ----------------------------------------------------------------------------- the tools
-def list_public_releases(cohort: Cohort = None) -> PublicReleases:
+def list_public_releases(cohort: Cohort = None, ctx: Context | None = None) -> PublicReleases:
     """List the public AACR Project GENIE BPC releases that the package knows.
 
     For each release: its cohort and version, the published number of patients, the contributing
@@ -386,6 +391,7 @@ def list_public_releases(cohort: Cohort = None) -> PublicReleases:
     and it needs no access to the data. Downloading a release needs an approved GENIE access request on
     Synapse.
     """
+    _declared_only(ctx, list_public_releases)
     label = _chosen_cohort(cohort)
     return PublicReleases(
         registry_generated_on=releases.registry_generated_on(),
@@ -396,6 +402,7 @@ def list_public_releases(cohort: Cohort = None) -> PublicReleases:
 def lookup_variable(
     variable: Annotated[str, Field(description="Name of the variable, as the Variable Synopses write it.")],
     table: Table = None,
+    ctx: Context | None = None,
 ) -> VariableLookup:
     """Show how each cohort declares one variable.
 
@@ -404,6 +411,7 @@ def lookup_variable(
     permitted values. The data dictionary was compiled from the Variable Synopsis of each public release.
     It describes the data and holds none.
     """
+    _declared_only(ctx, lookup_variable)
     declared = dictionary.load()
     name = variable.strip().lower()
     held = set(declared.lookup(name)["table"])
@@ -428,6 +436,7 @@ def list_variable_differences(
     ] = None,
     limit: Annotated[int, Field(ge=1, le=500, description="Largest number of differences to give.")] = 50,
     offset: Annotated[int, Field(ge=0, description="Number of selected differences to pass over.")] = 0,
+    ctx: Context | None = None,
 ) -> VariableDifferences:
     """List the variables that the cohorts do not declare alike.
 
@@ -436,6 +445,7 @@ def list_variable_differences(
     another spelling) and label (the labels differ). The answer counts the selected differences by table
     and by kind and gives them a part at a time: ask again with a higher offset for the next part.
     """
+    _declared_only(ctx, list_variable_differences)
     wanted = set(kinds or DIFFERENCES)
     chosen = [
         difference
@@ -460,6 +470,7 @@ def list_crosswalk_rules(
         list[Literal[harmonize.crosswalk.RULE_KINDS]] | None,
         Field(description="Kinds of rule to list. Left out, all kinds are listed."),
     ] = None,
+    ctx: Context | None = None,
 ) -> CrosswalkRules:
     """List the rules by which the package harmonizes the cohorts.
 
@@ -469,6 +480,7 @@ def list_crosswalk_rules(
     changes: a known difference is left as it is). Every rule names its cohorts, its variables and the
     basis for it. The rules are given in the order in which they are applied.
     """
+    _declared_only(ctx, list_crosswalk_rules)
     crosswalk = harmonize.load_crosswalk()
     label = _chosen_cohort(cohort)
     wanted = set(kinds or harmonize.crosswalk.RULE_KINDS)
