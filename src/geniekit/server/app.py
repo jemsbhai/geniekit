@@ -5,7 +5,8 @@ these settings allow, and :func:`instructions` gives what such a server tells a 
 :func:`run` serves it as its settings say. Over standard input and output a client starts the server as a
 subprocess, and the two exchange one JSON-RPC message per line. Over HTTP the server listens at an address
 of its machine, every message of a client is a request of its own, and no request is taken without an
-access token that the server can check. :func:`asgi` gives the server over HTTP as an ASGI app.
+access token that the server can check. The call of a tool that asks for a scope of its own is refused there
+where the token lacks that scope. :func:`asgi` gives the server over HTTP as an ASGI app.
 """
 
 from __future__ import annotations
@@ -17,9 +18,11 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from mcp.server import MCPServer
+from mcp.server.auth.routes import build_resource_metadata_url
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import AnyHttpUrl
+from starlette.middleware import Middleware
 
 from .._version import __version__
 from . import cohorts, metadata, prompts, tables, tokens, writes
@@ -209,6 +212,25 @@ def _served(settings: Settings) -> dict[str, Any]:
     }
 
 
+class _Server(MCPServer):
+    """The server object of the package: that of the SDK, with the scopes of the tools held over HTTP.
+
+    The app that the SDK builds for a server over HTTP checks the token of every request and the scope to
+    read. This class adds the check that holds the call of a tool to the scope of that tool
+    (:class:`geniekit.server.tokens.Scoped`). The SDK serves the app that this method returns, so a server
+    that is run and one that is driven as an ASGI app hold a request to the same.
+    """
+
+    def streamable_http_app(self, **options: Any) -> Starlette:
+        web = super().streamable_http_app(**options)
+        held = self.settings.auth
+        if held is not None and held.resource_server_url is not None:
+            told = str(build_resource_metadata_url(held.resource_server_url))
+            # at the end of the list the check runs behind the two of the SDK that take the token of a request
+            web.user_middleware.append(Middleware(tokens.Scoped, metadata=told))
+        return web
+
+
 def build(settings: Settings | None = None) -> MCPServer:
     """Make the server for ``settings``, or for no setting at all.
 
@@ -218,11 +240,12 @@ def build(settings: Settings | None = None) -> MCPServer:
     and after the one that asks for a table.
 
     A server whose transport is HTTP checks a token on every request that reaches it over HTTP, and a
-    token needs the scope :data:`geniekit.server.tokens.READ` to reach it. A key set of the issuer that
-    cannot stand raises a ValueError here.
+    token needs the scope :data:`geniekit.server.tokens.READ` to reach it. The tools of
+    :data:`geniekit.server.tokens.TOOLS` each need a scope of their own beside it. A key set of the issuer
+    that cannot stand raises a ValueError here.
     """
     settings = Settings() if settings is None else settings
-    server = MCPServer(
+    server = _Server(
         NAME,
         instructions=instructions(settings),
         version=__version__,

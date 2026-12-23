@@ -50,6 +50,7 @@ from ..aggregate import audit, ledger, model, release
 from .cohorts import IN_USE, NOT_MADE, WAIT, Cohorts, RefusedError
 from .metadata import ANNOTATIONS, _declared_only, _described
 from .settings import Settings
+from .tokens import _scoped
 
 __all__ = [
     "ENTERS",
@@ -770,7 +771,11 @@ class Tables:
         the next question that its audit puts to the solver: the request is then left open, and nothing
         enters the ledger for it. A request that puts no further question runs to its end, so its release
         can be in the ledger although no one received it: look in list_audited_releases before asking again.
+
+        Over HTTP this tool needs a token with the scope geniekit:tables, beside the scope to read. A call
+        whose token lacks it is refused, and nothing is counted for it.
         """
+        _scoped(self.request_table)
         _declared_only(ctx, self.request_table)
         try:
             work = partial(self._request, cohort, rows, columns, filters or {}, policy, threshold)

@@ -456,9 +456,9 @@ async def test_the_question_before_a_write_and_its_answer_are_two_requests_of_on
     out.mkdir()
     able = {**META, "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"form": {}}}}
     yes = {"action": "accept", "content": {"confirm": True}}
-    one = signed(made, sub="one", scope=tokens.READ)
-    later = signed(made, sub="one", scope=tokens.READ, exp=int(time.time()) + 120)
-    two = signed(made, sub="two", scope=tokens.READ)
+    one = signed(made, sub="one", scope=f"{tokens.READ} {tokens.WRITE}")
+    later = signed(made, sub="one", scope=f"{tokens.READ} {tokens.WRITE}", exp=int(time.time()) + 120)
+    two = signed(made, sub="two", scope=f"{tokens.READ} {tokens.WRITE}")
     assert one != later
     async with serving(over_http(tmp_path, made, out=out)) as client:
         first = await post(client, message(1, "tools/call", name=TOOL, arguments=ASKED, _meta=able), one)

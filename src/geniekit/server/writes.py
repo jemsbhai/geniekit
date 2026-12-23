@@ -11,9 +11,10 @@ revision the SDK puts the same question in the way of that revision.
 The function that asks is a function of this module, since the annotation of a tool is read in the module
 and can name nothing of one server. It finds the settings of its server in the context of the call: they are
 what the handlers of a server share while it serves (:func:`geniekit.server.app.build`). What is refused
-whatever the user says is refused before the question: an argument that the tool does not declare, a cohort
-that the package does not know, and a folder that is there already. A client that did not declare that its
-user can be asked gets the error of the protocol for that, in the words of the SDK, and nothing is written.
+whatever the user says is refused before the question: a call over HTTP whose token lacks the scope to write,
+an argument that the tool does not declare, a cohort that the package does not know, and a folder that is
+there already. A client that did not declare that its user can be asked gets the error of the protocol for
+that, in the words of the SDK, and nothing is written.
 
 The one tool so far writes a synthetic cohort. Its files hold one row for each record of the cohort, so they
 are never returned: the answer names the folder and nothing in it. Which tables a generated cohort has
@@ -37,6 +38,7 @@ from .. import io, releases, synthetic
 from .cohorts import _PREFIX, Label
 from .metadata import _declared_only, _described, _label, _unknown_cohort
 from .settings import Settings
+from .tokens import _scoped
 
 __all__ = [
     "REFUSALS",
@@ -213,6 +215,9 @@ class Writes:
         cohort has depends on its data. A folder that is there already is never written into. That, a cohort
         that the package does not know and an argument that this tool does not declare are errors in the
         words of the server, and the user is not asked for any of them.
+
+        Over HTTP this tool needs a token with the scope geniekit:write, beside the scope to read. A call
+        whose token lacks it is refused, and the user is not asked.
         """
         terms = _terms(cohort, n_patients, seed)
         refusal = _refusal(confirmed)
@@ -231,10 +236,12 @@ def confirm_synthetic_cohort(cohort: str, n_patients: int, seed: int, ctx: Conte
     calls with the answer of its user, so what it checks is checked both times, and an answer counts only
     for the question as it was put.
 
-    Refused before the question, each with a ToolError in the words of the server: an argument that the tool
-    does not declare, a cohort that the package does not know, and a folder that is there already.
+    Refused before the question, each with a ToolError in the words of the server: a call whose token lacks
+    the scope of the tool, an argument that the tool does not declare, a cohort that the package does not
+    know, and a folder that is there already.
     """
     held = Writes(ctx.request_context.lifespan_context)
+    _scoped(held.write_synthetic_cohort)
     _declared_only(ctx, held.write_synthetic_cohort)
     name = str(_terms(cohort, n_patients, seed)["name"])
     folder = held.folder(name)

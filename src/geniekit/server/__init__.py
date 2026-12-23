@@ -12,7 +12,7 @@ of these cohorts hold, which carry every count that a server tells, and the requ
 enters a release in a ledger), ``writes`` (the files that a server writes below the folder of its operator,
 each after the user has said yes), ``prompts`` (the requests in plain words that a user picks, and the
 completion of what the user fills in) and ``tokens`` (the check of the access token that a request over
-HTTP carries).
+HTTP carries, and the scope that a tool asks of that token).
 """
 
 from .app import build, run
