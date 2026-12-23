@@ -8,13 +8,16 @@ the two exchange one JSON-RPC message per line.
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import AsyncIterator, Callable
+
 from mcp.server import MCPServer
 
 from .._version import __version__
-from . import cohorts, metadata, prompts, tables
+from . import cohorts, metadata, prompts, tables, writes
 from .settings import Settings
 
-__all__ = ["INSTRUCTIONS", "NAME", "WITH_LEDGERS", "WITH_LIMIT", "build", "instructions", "run"]
+__all__ = ["INSTRUCTIONS", "NAME", "WITH_LEDGERS", "WITH_LIMIT", "WITH_OUT", "build", "instructions", "run"]
 
 #: The name under which the server presents itself to a client.
 NAME = "geniekit"
@@ -53,14 +56,41 @@ WITH_LIMIT = (
     "limit."
 )
 
+#: What a server that has a folder for written files tells in addition.
+WITH_OUT = (
+    "This server writes files. write_synthetic_cohort generates a synthetic cohort and writes its tables as "
+    "CSV files into a new folder, below the folder that the operator set for written files. Before it "
+    "writes, the server asks the user to confirm, and it writes only after a yes. The answer of the tool "
+    "names the folder and tells no count."
+)
+
 
 def instructions(settings: Settings | None = None) -> str:
     """What a server with these settings tells a client about itself."""
-    if settings is None or settings.ledgers is None:
-        return INSTRUCTIONS
-    if settings.limit is None:
-        return f"{INSTRUCTIONS} {WITH_LEDGERS}"
-    return f"{INSTRUCTIONS} {WITH_LEDGERS} {WITH_LIMIT}"
+    settings = Settings() if settings is None else settings
+    told = [INSTRUCTIONS]
+    if settings.ledgers is not None:
+        told.append(WITH_LEDGERS)
+    if settings.limit is not None:
+        told.append(WITH_LIMIT)
+    if settings.out is not None:
+        told.append(WITH_OUT)
+    return " ".join(told)
+
+
+def _shared(settings: Settings) -> Callable[[MCPServer], contextlib.AbstractAsyncContextManager[Settings]]:
+    """What the handlers of a server share while it serves: its settings.
+
+    The SDK calls the function that is returned when the server starts to serve, and hands what it gives to
+    every call, in its context. So a function that the SDK runs for a tool finds the settings of the server
+    that was called, also where one process holds two servers.
+    """
+
+    @contextlib.asynccontextmanager
+    async def serving(server: MCPServer) -> AsyncIterator[Settings]:
+        yield settings
+
+    return serving
 
 
 def build(settings: Settings | None = None) -> MCPServer:
@@ -68,14 +98,18 @@ def build(settings: Settings | None = None) -> MCPServer:
 
     Every call makes a new server object. Its tools, its resources and its prompts are added in a fixed
     order, so that two servers with the same settings list the same of each in the same order. What needs
-    a setting is there only where the setting was given.
+    a setting is there only where the setting was given. A tool that writes comes after the tools that read
+    and after the one that asks for a table.
     """
     settings = Settings() if settings is None else settings
-    server = MCPServer(NAME, instructions=instructions(settings), version=__version__)
+    server = MCPServer(
+        NAME, instructions=instructions(settings), version=__version__, lifespan=_shared(settings)
+    )
     metadata.register(server)
     served = cohorts.register(server, settings)
     if served is not None:
         tables.register(server, settings, served)
+    writes.register(server, settings)
     prompts.register(server, served, settings)
     return server
 

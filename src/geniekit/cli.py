@@ -358,6 +358,7 @@ def cmd_mcp(args: argparse.Namespace) -> int:
             within=args.within,
             time_limit=args.time_limit,
             limit=args.limit,
+            out=args.out,
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -565,6 +566,12 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="FOLDER",
         help="the folder that holds the release folders, each named <COHORT>_<version>; it is the setting "
         "of the holder of access, and without it the server reads no release",
+    )
+    pm.add_argument(
+        "--out",
+        metavar="FOLDER",
+        help="the folder below which the tools of the server write files, each after a confirmation; "
+        "without it the server offers no tool that writes",
     )
     pm.add_argument(
         "--limit",

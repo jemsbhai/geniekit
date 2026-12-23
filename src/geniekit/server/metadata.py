@@ -25,6 +25,7 @@ from typing import Annotated, Any, Literal
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ResourceNotFoundError, ToolError
+from mcp.server.mcpserver.resolve import find_resolved_parameters
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
@@ -263,10 +264,15 @@ def _declared_only(ctx: Context | None, tool: Callable[..., object]) -> None:
     they were sent. A call from Python has none, and Python itself refuses an argument that a function does
     not take. The refusal is a ToolError in the words of the server, which name the argument and the
     arguments that the tool declares.
+
+    A parameter that the SDK fills in before the tool runs (``Annotated[..., Resolve(...)]``) is no argument
+    of the tool: like the context, it is missing from the input schema, and the SDK leaves a value out that
+    a caller sends under its name. So such a name is refused as any other that the tool does not declare.
     """
     if ctx is None:
         return
-    declared = [name for name in inspect.signature(tool).parameters if name != "ctx"]
+    filled = find_resolved_parameters(tool)
+    declared = [name for name in inspect.signature(tool).parameters if name != "ctx" and name not in filled]
     sent = (ctx.request_context.params or {}).get("arguments") or {}
     for name in sent:
         if name not in declared:

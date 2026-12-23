@@ -15,7 +15,11 @@ from pathlib import Path
 __all__ = ["Settings"]
 
 # how a message names the folder of a setting
-_FOLDERS = {"ledgers": "the folder of the ledgers", "releases": "the folder of the releases"}
+_FOLDERS = {
+    "ledgers": "the folder of the ledgers",
+    "releases": "the folder of the releases",
+    "out": "the folder of the written files",
+}
 
 # how a message names the limit of a request for a table
 _LIMIT = "the limit of a request for a table"
@@ -49,7 +53,11 @@ class Settings:
     value where the operator gives none, and a server without it gives no table on demand. A table is given
     through the ledger of its cohort, so the limit is given only together with ``ledgers``.
 
-    Each of the two folders is the path of a folder that exists, and is held as a :class:`~pathlib.Path`.
+    ``out`` is the folder of the written files. The tools of a server write below it and nowhere else, and
+    a server without it offers no tool that writes. A ledger and a release are no place for such files, so
+    this folder is neither of the two folders above, lies in neither and holds neither.
+
+    Each of the three folders is the path of a folder that exists, and is held as a :class:`~pathlib.Path`.
     Each of the two times is a positive number, and is held as a float. The limit is a whole number from 1
     on, and is held as an int. A setting that cannot stand raises a ValueError. Each further setting comes
     with the part of the server that uses it, as a field that is given by name.
@@ -60,6 +68,7 @@ class Settings:
     within: float = 60.0
     time_limit: float = 10.0
     limit: int | None = None
+    out: Path | None = None
 
     def __post_init__(self) -> None:
         for name, words in _FOLDERS.items():
@@ -99,3 +108,17 @@ class Settings:
                     "ledger"
                 )
             object.__setattr__(self, "limit", int(self.limit))
+        if self.out is not None:
+            for name in ("ledgers", "releases"):
+                other = getattr(self, name)
+                if other is not None and _overlap(self.out, other):
+                    raise ValueError(
+                        f"{_FOLDERS['out']}, {self.out}, is, holds or lies in {_FOLDERS[name]}, {other}, "
+                        "and a tool writes into no ledger and no release"
+                    )
+
+
+def _overlap(one: Path, other: Path) -> bool:
+    """Whether two folders are the same folder, or one of them lies in the other."""
+    one, other = one.resolve(), other.resolve()
+    return one == other or one in other.parents or other in one.parents
