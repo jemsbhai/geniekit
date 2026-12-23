@@ -16,12 +16,14 @@ first token comes. A token names its key by the key id in its header. What a tok
 by its scopes, which are the names in :data:`SCOPES`.
 
 A token that is refused is refused without a reason: the answer is None, nothing of the token is logged, and
-no error leaves the check, whatever a token holds.
+no error leaves the check, whatever a token holds. One thing is told to the operator, in the log of the
+server: that the key set could not be fetched from its address, since no token is taken until it can be.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -31,7 +33,9 @@ from mcp.server.auth.provider import AccessToken
 
 from .settings import Settings
 
-__all__ = ["ALGORITHMS", "READ", "SCOPES", "TABLES", "WRITE", "Verifier"]
+__all__ = ["ALGORITHMS", "NOT_FETCHED", "READ", "SCOPES", "TABLES", "WRITE", "Verifier"]
+
+logger = logging.getLogger(__name__)
 
 #: The scopes of the server. A token needs the first to reach the server at all. The second is for the tool
 #: that asks for a table, which enters a release in a ledger, and the third for the tools that write files.
@@ -54,6 +58,12 @@ ALGORITHMS = {
     "ES512": "EC",
     "EdDSA": "OKP",
 }
+
+#: What the log of a server says where the key set of the issuer could not be fetched, with its address.
+NOT_FETCHED = (
+    "The key set of the issuer could not be fetched from %s. No token can be checked without it, so every "
+    "request is refused until it can be fetched."
+)
 
 # the claims that a token has to carry: when it ends, who issued it, and for whom
 _REQUIRED = ("exp", "iss", "aud")
@@ -116,6 +126,7 @@ class Verifier:
             raise ValueError("a server without an issuer, an address and a key set checks no token")
         self.issuer = settings.issuer
         self.resource = settings.resource
+        self.keys = settings.keys
         self._held: dict[str, jwt.PyJWK] | None = None
         self._fetched: jwt.PyJWKClient | None = None
         if isinstance(settings.keys, Path):
@@ -170,10 +181,14 @@ class Verifier:
         scope, a text with blanks between them. Nothing else of the token is kept.
 
         Whatever goes wrong while a token is checked, also a key set that cannot be fetched, the token is
-        not taken: the check fails closed, and it raises nothing.
+        not taken: the check fails closed, and it raises nothing. A key set that cannot be fetched is told
+        in the log, in the words of :data:`NOT_FETCHED` with its address and with nothing of the token.
         """
         try:
             return self._checked(token)
+        except jwt.PyJWKClientConnectionError:
+            logger.warning(NOT_FETCHED, self.keys)
+            return None
         except Exception:
             return None
 

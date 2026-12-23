@@ -2,22 +2,43 @@
 
 :func:`build` makes the server for the settings of an operator, with every tool, resource and prompt that
 these settings allow, and :func:`instructions` gives what such a server tells a client about itself.
-:func:`run` serves it over standard input and output, where a client starts the server as a subprocess and
-the two exchange one JSON-RPC message per line.
+:func:`run` serves it as its settings say. Over standard input and output a client starts the server as a
+subprocess, and the two exchange one JSON-RPC message per line. Over HTTP the server listens at an address
+of its machine, every message of a client is a request of its own, and no request is taken without an
+access token that the server can check. :func:`asgi` gives the server over HTTP as an ASGI app.
 """
 
 from __future__ import annotations
 
 import contextlib
+import re
 from collections.abc import AsyncIterator, Callable
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from mcp.server import MCPServer
+from mcp.server.auth.settings import AuthSettings
+from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import AnyHttpUrl
 
 from .._version import __version__
-from . import cohorts, metadata, prompts, tables, writes
-from .settings import Settings
+from . import cohorts, metadata, prompts, tables, tokens, writes
+from .settings import _TOKENS, Settings
 
-__all__ = ["INSTRUCTIONS", "NAME", "WITH_LEDGERS", "WITH_LIMIT", "WITH_OUT", "build", "instructions", "run"]
+if TYPE_CHECKING:
+    from starlette.applications import Starlette
+
+__all__ = [
+    "INSTRUCTIONS",
+    "NAME",
+    "WITH_LEDGERS",
+    "WITH_LIMIT",
+    "WITH_OUT",
+    "asgi",
+    "build",
+    "instructions",
+    "run",
+]
 
 #: The name under which the server presents itself to a client.
 NAME = "geniekit"
@@ -65,6 +86,15 @@ WITH_OUT = (
 )
 
 
+# the addresses on which a server listens that only its own machine reaches, and the names under which
+# that machine reaches itself, as a request names them
+_ALONE = ("127.0.0.1", "localhost", "::1")
+_OWN = ("127.0.0.1", "localhost", "[::1]")
+
+# one part of the path of an address, as the server takes it
+_PART = re.compile(r"[A-Za-z0-9._~-]+")
+
+
 def instructions(settings: Settings | None = None) -> str:
     """What a server with these settings tells a client about itself."""
     settings = Settings() if settings is None else settings
@@ -93,6 +123,92 @@ def _shared(settings: Settings) -> Callable[[MCPServer], contextlib.AbstractAsyn
     return serving
 
 
+def _address(given: str | None, words: str) -> AnyHttpUrl:
+    """An address of the settings as the SDK holds it; a ValueError for one that the SDK does not take."""
+    try:
+        return AnyHttpUrl(given)
+    except ValueError:
+        raise ValueError(f"{words}, {given}, cannot be read as an http or https address") from None
+
+
+def _checked(settings: Settings) -> dict[str, Any]:
+    """What makes a server check a token on every request, as the SDK takes it for a server object.
+
+    A server over HTTP gets the token check of its settings, and with it the address of the issuer and its
+    own address, which the SDK tells a client that comes without a token, and the scope without which a
+    token does not reach the server. A token is held to the address of the server by the check and by the
+    SDK. A server over standard input and output gets none of this: no token is checked there, so a key
+    set is not read for it either. A key set or an address that cannot stand raises a ValueError.
+    """
+    if settings.transport != "http":
+        return {}
+    return {
+        "token_verifier": tokens.Verifier(settings),
+        "auth": AuthSettings(
+            issuer_url=_address(settings.issuer, _TOKENS["issuer"]),
+            resource_server_url=_address(settings.resource, _TOKENS["resource"]),
+            required_scopes=[tokens.READ],
+            validate_token_resource=True,
+        ),
+    }
+
+
+def _endpoint(settings: Settings) -> str:
+    """The path at which a server over HTTP takes its requests: the path of its address, or / without one.
+
+    So the address of the settings is the address that a client sends its requests to, letter for letter.
+    A path that a client would not send as it stands raises a ValueError.
+    """
+    path = urlsplit(settings.resource or "").path or "/"
+    parts = path.strip("/").split("/") if path.strip("/") else []
+    plain = "//" not in path and all(_PART.fullmatch(part) and part not in (".", "..") for part in parts)
+    if not plain:
+        raise ValueError(
+            f"{_TOKENS['resource']}, {settings.resource}, has a path that the server cannot serve: each part "
+            "of a path is made of letters, digits and the signs - . _ ~, with one / between two parts"
+        )
+    return path
+
+
+def _taken(settings: Settings) -> TransportSecuritySettings:
+    """Which requests a server over HTTP takes, by the name that they call it and by where they come from.
+
+    A request names the host that it was sent to. The server takes it under the name of its address, with
+    the port of that address or, where that is the usual port of http or https, also without one. A server
+    that listens on an address which only its own machine reaches also takes the names of that machine,
+    with any port. A request that a page in a browser sends names the origin of that page: it is taken
+    where that origin is the address of the server or, on such a server, one of its own machine. The
+    settings ``allowed_hosts`` and ``allowed_origins`` add to the two lists. Any other request is refused
+    before the server looks at it, so a page of another site cannot reach a server on the machine of its
+    reader under a name of its own. A request that names no origin, as a client outside a browser sends
+    it, is held to the host alone.
+    """
+    parts = urlsplit(settings.resource or "")
+    scheme, name = parts.scheme.lower(), parts.hostname or ""
+    name = f"[{name}]" if ":" in name else name
+    usual = 443 if scheme == "https" else 80
+    port = parts.port or usual
+    hosts = [f"{name}:{port}"] + ([name] if port == usual else [])
+    origins = [f"{scheme}://{host}" for host in hosts]
+    if settings.host in _ALONE:
+        hosts += [f"{own}:*" for own in _OWN]
+        origins += [f"http://{own}:*" for own in _OWN]
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=list(dict.fromkeys([*hosts, *settings.allowed_hosts])),
+        allowed_origins=list(dict.fromkeys([*origins, *settings.allowed_origins])),
+    )
+
+
+def _served(settings: Settings) -> dict[str, Any]:
+    """How a server is served over HTTP, as the SDK takes it: everything but the port."""
+    return {
+        "host": settings.host,
+        "streamable_http_path": _endpoint(settings),
+        "transport_security": _taken(settings),
+    }
+
+
 def build(settings: Settings | None = None) -> MCPServer:
     """Make the server for ``settings``, or for no setting at all.
 
@@ -100,10 +216,18 @@ def build(settings: Settings | None = None) -> MCPServer:
     order, so that two servers with the same settings list the same of each in the same order. What needs
     a setting is there only where the setting was given. A tool that writes comes after the tools that read
     and after the one that asks for a table.
+
+    A server whose transport is HTTP checks a token on every request that reaches it over HTTP, and a
+    token needs the scope :data:`geniekit.server.tokens.READ` to reach it. A key set of the issuer that
+    cannot stand raises a ValueError here.
     """
     settings = Settings() if settings is None else settings
     server = MCPServer(
-        NAME, instructions=instructions(settings), version=__version__, lifespan=_shared(settings)
+        NAME,
+        instructions=instructions(settings),
+        version=__version__,
+        lifespan=_shared(settings),
+        **_checked(settings),
     )
     metadata.register(server)
     served = cohorts.register(server, settings)
@@ -114,11 +238,37 @@ def build(settings: Settings | None = None) -> MCPServer:
     return server
 
 
-def run(settings: Settings | None = None) -> int:
-    """Serve over standard input and output until the client closes them, and return the exit code 0.
+def asgi(settings: Settings) -> Starlette:
+    """Make the server for ``settings`` as an ASGI app, which is what :func:`run` serves over HTTP.
 
-    Standard output carries the messages of the protocol and nothing else. What the server logs goes to
-    standard error.
+    The app takes the requests of the protocol at the path of the address of the server, each with an
+    access token, and it tells at a second path, to anyone who asks, which issuer signs the tokens that it
+    takes. One process serves the app: what a tool asks a user travels with a state that only the process
+    which asked can read. Settings whose transport is not HTTP raise a ValueError, and so does what
+    :func:`build` refuses.
     """
-    build(settings).run(transport="stdio")
+    if settings.transport != "http":
+        raise ValueError("a server has an ASGI app only where its transport is http")
+    return build(settings).streamable_http_app(**_served(settings))
+
+
+def run(settings: Settings | None = None) -> int:
+    """Serve as the settings say until the server is stopped, and return the exit code 0.
+
+    Over standard input and output the server ends when the client closes them. Standard output carries the
+    messages of the protocol and nothing else, and what the server logs goes to standard error. Over HTTP
+    the server listens at the host and the port of its settings until its process is stopped, as an
+    operator does with an interrupt from the keyboard. The web server that the SDK starts for it logs one
+    line for each request, with the address of its sender, its first line and its status, and no header.
+    What cannot be served raises a ValueError before anything is served: a key set of the issuer that
+    cannot stand, and an address of the server whose path it cannot serve.
+    """
+    settings = Settings() if settings is None else settings
+    server = build(settings)
+    if settings.transport == "http":
+        # an operator stops the server with an interrupt from the keyboard, which is no error
+        with contextlib.suppress(KeyboardInterrupt):
+            server.run(transport="streamable-http", port=settings.port, **_served(settings))
+    else:
+        server.run(transport="stdio")
     return 0

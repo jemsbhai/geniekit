@@ -2,7 +2,8 @@
 
 The server needs the extra ``mcp`` (``pip install geniekit[mcp]``), which brings the Python SDK of the
 protocol. ``geniekit mcp`` starts it. The command line imports this package for that command alone, so
-that everything else works without the SDK.
+that everything else works without the SDK. A server speaks with one client on standard input and output,
+or it listens for its clients over HTTP, where no request is taken without an access token.
 
 Modules: ``settings`` (what an operator sets), ``app`` (the server object and how it is served),
 ``metadata`` (tools and resources on the metadata that the package ships), ``cohorts`` (the cohorts that

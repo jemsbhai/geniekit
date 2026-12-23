@@ -404,3 +404,36 @@ def test_a_key_set_at_an_address_is_fetched_when_a_token_comes_and_kept(tmp_path
     assert (
         tokens.Verifier(Settings(issuer=ISSUER, resource=RESOURCE, keys=ADDRESS)).check(signed(made)) is None
     )
+
+
+def test_a_key_set_that_cannot_be_fetched_is_told_in_the_log_without_the_token(made, monkeypatch, caplog):
+    held = [None]
+
+    def opening(*handlers):
+        def fetch(request, timeout=None):
+            if held[-1] is None:
+                raise urllib.error.URLError("no route to the issuer")
+            return io.BytesIO(json.dumps(held[-1]).encode("utf-8"))
+
+        return SimpleNamespace(open=fetch)
+
+    monkeypatch.setattr(urllib.request, "build_opener", opening)
+    check = tokens.Verifier(Settings(issuer=ISSUER, resource=RESOURCE, keys=ADDRESS))
+    token = signed(made, scope="geniekit:read")
+    # nothing is fetched when the check is made, so nothing is told then
+    assert caplog.records == []
+    assert check.check(token) is None
+    # the operator is told once for the fetch that failed: the address of the key set, in fixed words
+    (record,) = caplog.records
+    assert (record.name, record.levelname) == ("geniekit.server.tokens", "WARNING")
+    assert record.getMessage() == tokens.NOT_FETCHED % ADDRESS and ADDRESS in record.getMessage()
+    assert record.getMessage().startswith("The key set of the issuer could not be fetched from https://")
+    # nothing of the token is in the line, and nothing of what the fetch said
+    assert token not in caplog.text and "no route" not in caplog.text
+    # once the set can be fetched the same token is taken, and a token that is refused for what it says or
+    # for a key id that the set does not hold is refused without a line
+    held.append(public(made))
+    assert check.check(token).scopes == ["geniekit:read"]
+    assert check.check(signed(made, exp=1)) is None
+    assert check.check(signed(made, header={"kid": "e2"})) is None
+    assert len(caplog.records) == 1

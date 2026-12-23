@@ -362,11 +362,17 @@ def cmd_mcp(args: argparse.Namespace) -> int:
             issuer=args.issuer,
             resource=args.resource,
             keys=args.keys,
+            transport=args.transport,
+            host=args.host,
+            port=args.port,
+            allowed_hosts=tuple(args.allowed_hosts or ()),
+            allowed_origins=tuple(args.allowed_origins or ()),
         )
+        # a key set that cannot stand is found when the server is made, before anything is served
+        return app.run(chosen)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    return app.run(chosen)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -554,9 +560,50 @@ def build_parser() -> argparse.ArgumentParser:
     pm = sub.add_parser(
         "mcp",
         help="serve the package over the Model Context Protocol (needs the extra mcp)",
-        description="Serve the package over the Model Context Protocol on standard input and output. "
-        "A client starts this command as a subprocess; it ends when the client closes its input. Every "
-        "setting of the server is an argument of this command, and none is read from the environment.",
+        description="Serve the package over the Model Context Protocol. Where nothing else is said, the "
+        "server speaks on standard input and output: a client starts this command as a subprocess, and it "
+        "ends when the client closes its input. With --transport http it listens at an address until it is "
+        "stopped, and it takes no request without an access token that it can check. Every setting of the "
+        "server is an argument of this command, and none is read from the environment.",
+    )
+    pm.add_argument(
+        "--transport",
+        choices=("stdio", "http"),
+        default="stdio",
+        help="how the server is served: stdio, on standard input and output, or http, over Streamable HTTP "
+        "at --host and --port; http needs --issuer, --resource and --keys (default: stdio)",
+    )
+    pm.add_argument(
+        "--host",
+        default="127.0.0.1",
+        metavar="ADDRESS",
+        help="the address of this machine on which the server listens over HTTP (default: 127.0.0.1, which "
+        "only this machine reaches)",
+    )
+    pm.add_argument(
+        "--port",
+        type=int,
+        default=8000,
+        metavar="PORT",
+        help="the port on which the server listens over HTTP, from 1 to 65535 (default: 8000)",
+    )
+    pm.add_argument(
+        "--allowed-host",
+        action="append",
+        dest="allowed_hosts",
+        metavar="HOST",
+        help="a further host that a request over HTTP may name, beside that of --resource and, on a "
+        "--host that only this machine reaches, the names of this machine; written as a request names "
+        "it, such as genie.example.org or 10.0.0.5:8000, or with :* for any port; can be given more "
+        "than once",
+    )
+    pm.add_argument(
+        "--allowed-origin",
+        action="append",
+        dest="allowed_origins",
+        metavar="ORIGIN",
+        help="a further origin from which a page in a browser may send requests over HTTP, beside that "
+        "of --resource, such as https://app.example.org; can be given more than once",
     )
     pm.add_argument(
         "--ledgers",
