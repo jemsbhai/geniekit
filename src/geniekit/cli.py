@@ -359,6 +359,9 @@ def cmd_mcp(args: argparse.Namespace) -> int:
             time_limit=args.time_limit,
             limit=args.limit,
             out=args.out,
+            issuer=args.issuer,
+            resource=args.resource,
+            keys=args.keys,
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -594,6 +597,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=10.0,
         metavar="SECONDS",
         help="seconds for one question of an audit (default: 10)",
+    )
+    pm.add_argument(
+        "--issuer",
+        metavar="ADDRESS",
+        help="the address of the authorization server whose tokens the server takes over HTTP; a token has "
+        "to name it as its issuer",
+    )
+    pm.add_argument(
+        "--resource",
+        metavar="ADDRESS",
+        help="the address under which clients reach the server over HTTP; a token has to be issued for it",
+    )
+    pm.add_argument(
+        "--keys",
+        metavar="KEYS",
+        help="the key set of the issuer, a JSON Web Key Set as a file or at an https address; tokens are "
+        "signed with asymmetric keys alone, so the server holds no secret; --issuer, --resource and --keys "
+        "are given together, and over standard input and output no token is checked",
     )
     pm.set_defaults(func=cmd_mcp)
     return p
