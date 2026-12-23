@@ -11,6 +11,10 @@ Every count that a server tells about a cohort is in these files. The list of th
 ledger and the words of a refusal hold no count and no key of one. Of the audit of a ledger the server tells
 the verdict and nothing else, because an audit names the counts that fail.
 
+The tools that answer with the files of a release name the table view of the server
+(:mod:`geniekit.server.views`). A host that shows MCP Apps shows these files there as tables, and the view
+gets nothing but the answer of the tool.
+
 A server whose operator set a limit also gives a table on demand. A request names a cohort, one or two of its
 row variables, filters on levels of further ones, and a policy. Its table is counted, the policy makes its
 release with everything that the ledger holds standing, and the release enters the ledger only when the audit
@@ -47,6 +51,7 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from ..aggregate import audit, ledger, model, release
+from . import views
 from .cohorts import IN_USE, NOT_MADE, WAIT, Cohorts, RefusedError
 from .metadata import ANNOTATIONS, _declared_only, _described
 from .settings import Settings
@@ -704,6 +709,9 @@ class Tables:
         With the files come the number of the release and the SHA-256 that the ledger records for it, so
         that the files can be compared with the ledger. Every count that this server tells about a cohort is
         in such files.
+
+        A host that shows MCP Apps shows this answer in the table view of the server: what the log declares,
+        and every table as its file prints it. The view shows nothing that these files do not hold.
         """
         _declared_only(ctx, self.get_audited_release)
         try:
@@ -772,6 +780,9 @@ class Tables:
         enters the ledger for it. A request that puts no further question runs to its end, so its release
         can be in the ledger although no one received it: look in list_audited_releases before asking again.
 
+        A host that shows MCP Apps shows the answer in the table view of the server: the release of an
+        answered request as its tables, and of a refused request the kind of the refusal and its terms.
+
         Over HTTP this tool needs a token with the scope geniekit:tables, beside the scope to read. A call
         whose token lacks it is refused, and nothing is counted for it.
         """
@@ -815,23 +826,25 @@ def register(server: MCPServer, settings: Settings, served: Cohorts) -> Tables:
 
     They read the ledgers of the cohorts that the server serves, so ``served`` is the
     :class:`~geniekit.server.cohorts.Cohorts` of a server that has a folder of ledgers. The tool that asks
-    for a table is added only where the limit of a request was set. The :class:`Tables` of the server is
-    returned.
+    for a table is added only where the limit of a request was set. The two tools that answer with the files
+    of a release name the table view, and the view is added after the resources, so that a tool names no view
+    that the server does not give. The :class:`Tables` of the server is returned.
     """
     held = Tables(settings, served)
     tools = (
-        (held.list_audited_releases, "List the releases of a cohort"),
-        (held.get_audited_release, "Give one release of a cohort"),
-        (held.audit_cohort, "Audit the releases of a cohort together"),
+        (held.list_audited_releases, "List the releases of a cohort", None),
+        (held.get_audited_release, "Give one release of a cohort", views.SHOWN),
+        (held.audit_cohort, "Audit the releases of a cohort together", None),
     )
-    for tool, title in tools:
-        server.add_tool(tool, title=title, description=_described(tool), annotations=ANNOTATIONS)
+    for tool, title, view in tools:
+        server.add_tool(tool, title=title, description=_described(tool), annotations=ANNOTATIONS, meta=view)
     if settings.limit is not None:
         server.add_tool(
             held.request_table,
             title="Ask for a table of a cohort",
             description=_described(held.request_table),
             annotations=ENTERS,
+            meta=views.SHOWN,
         )
     resources = (
         (held.releases_of, RELEASES, "releases", "Releases of a cohort"),
@@ -845,4 +858,5 @@ def register(server: MCPServer, settings: Settings, served: Cohorts) -> Tables:
             description=_described(function),
             mime_type="application/json",
         )(function)
+    views.register(server)
     return held

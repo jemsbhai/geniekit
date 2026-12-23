@@ -9,7 +9,8 @@ Modules: ``settings`` (what an operator sets), ``app`` (the server object and ho
 ``metadata`` (tools and resources on the metadata that the package ships), ``cohorts`` (the cohorts that
 a server serves, and what it tells about them without a count), ``tables`` (the releases that the ledgers
 of these cohorts hold, which carry every count that a server tells, and the request for a table, which
-enters a release in a ledger), ``writes`` (the files that a server writes below the folder of its operator,
+enters a release in a ledger), ``views`` (the table view, in which a host that shows MCP Apps shows a release
+as its tables), ``writes`` (the files that a server writes below the folder of its operator,
 each after the user has said yes), ``prompts`` (the requests in plain words that a user picks, and the
 completion of what the user fills in) and ``tokens`` (the check of the access token that a request over
 HTTP carries, and the scope that a tool asks of that token).

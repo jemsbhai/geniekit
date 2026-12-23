@@ -238,7 +238,7 @@ async def test_a_server_with_ledgers_offers_its_cohorts(tmp_path):
             assert name in client.instructions
         # the resources of the cohorts follow those of the metadata
         listed = (await client.list_resources()).resources
-        assert [resource.uri for resource in listed][3:] == ["geniekit://cohorts"] == [cohorts.COHORTS]
+        assert [resource.uri for resource in listed][3:4] == ["geniekit://cohorts"] == [cohorts.COHORTS]
         templates = (await client.list_resource_templates()).resource_templates
         assert [each.uri_template for each in templates][1:2] == ["geniekit://cohorts/{cohort}"]
         assert templates[1].uri_template == cohorts.COHORT

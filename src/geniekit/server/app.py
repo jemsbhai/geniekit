@@ -25,7 +25,7 @@ from pydantic import AnyHttpUrl
 from starlette.middleware import Middleware
 
 from .._version import __version__
-from . import cohorts, metadata, prompts, tables, tokens, writes
+from . import cohorts, metadata, prompts, tables, tokens, views, writes
 from .settings import _TOKENS, Settings
 
 if TYPE_CHECKING:
@@ -237,7 +237,8 @@ def build(settings: Settings | None = None) -> MCPServer:
     Every call makes a new server object. Its tools, its resources and its prompts are added in a fixed
     order, so that two servers with the same settings list the same of each in the same order. What needs
     a setting is there only where the setting was given. A tool that writes comes after the tools that read
-    and after the one that asks for a table.
+    and after the one that asks for a table. A server that has a folder of ledgers has the table view
+    (:mod:`geniekit.server.views`), and it tells a client that it supports MCP Apps.
 
     A server whose transport is HTTP checks a token on every request that reaches it over HTTP, and a
     token needs the scope :data:`geniekit.server.tokens.READ` to reach it. The tools of
@@ -250,6 +251,7 @@ def build(settings: Settings | None = None) -> MCPServer:
         instructions=instructions(settings),
         version=__version__,
         lifespan=_shared(settings),
+        extensions=views.extensions(settings),
         **_checked(settings),
     )
     metadata.register(server)
