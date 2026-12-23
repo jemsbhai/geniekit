@@ -29,8 +29,11 @@ no further question runs to its end, and its release is then in the ledger altho
 
 from __future__ import annotations
 
+import queue
 import re
+import threading
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Literal, TypeVar
@@ -380,6 +383,65 @@ def _entered(folder: Path, number: int) -> dict[str, bytes]:
     return {name: found[name].read_bytes() for name in sorted(found)}
 
 
+class _Solvers:
+    """The threads in which a server calls the solver of the package: started when needed, and never ended.
+
+    The solver that the package calls through SciPy keeps threads of its own for each thread that calls it,
+    and it takes them down when that thread ends. On Windows, on a machine with many processors, this has
+    ended in an access violation at the end of a worker thread, and in a process that stood still where
+    many short threads called the solver. The work of a call runs in a worker thread, which ends sooner or
+    later, so the work does not call the solver itself. It hands each question to one of the threads here
+    and waits for the answer.
+
+    A question goes to a thread that is free, and a further thread is started where none is, so a question
+    never waits behind another one. No thread here ends while its process lives. They are daemon threads, so
+    they keep no process from ending, and they end with it without taking anything down.
+    """
+
+    def __init__(self) -> None:
+        self._asked: queue.SimpleQueue[tuple[Future, Callable[[], object]]] = queue.SimpleQueue()
+        self._counting = threading.Lock()
+        self._free = 0
+        self._started = 0
+
+    def ask(self, question: Callable[[], _Told]) -> _Told:
+        """Have ``question`` called in one of the threads, and give back what it returns.
+
+        The thread that asks waits until the question is answered. What the question raises is raised here.
+        """
+        answered: Future[_Told] = Future()
+        with self._counting:
+            if self._free:
+                self._free -= 1
+            else:
+                self._started += 1
+                threading.Thread(
+                    target=self._answer, name=f"geniekit solver {self._started}", daemon=True
+                ).start()
+            self._asked.put((answered, question))
+        return answered.result()
+
+    def _answer(self) -> None:
+        """Answer one question after the other, for as long as the process lives."""
+        while True:
+            answered, question = self._asked.get()
+            try:
+                found = question()
+            except BaseException as raised:
+                with self._counting:
+                    self._free += 1
+                answered.set_exception(raised)
+            else:
+                # the thread counts as free before the answer is out, so that whoever asks next finds it
+                with self._counting:
+                    self._free += 1
+                answered.set_result(found)
+
+
+# the threads of this process in which a server calls the solver
+_SOLVERS = _Solvers()
+
+
 def _solver(given_up: Callable[[], bool] | None) -> audit.Solver:
     """The solver of one call: that of the package, until the caller of the call has given up.
 
@@ -389,13 +451,15 @@ def _solver(given_up: Callable[[], bool] | None) -> audit.Solver:
     caller has given up. A call from Python has no caller who could, and gives None.
 
     The solver of the package is looked up at every question, in the ledger module, where a ledger takes it
-    for a request that has a time.
+    for a request that has a time. It is not called in the thread that asks, which may end soon: the
+    question is handed to a thread that never ends (:class:`_Solvers`), and the thread that asks waits for
+    its answer.
     """
 
     def answer(program: audit.Program, time_limit: float | None) -> tuple[str, Sequence[float] | None]:
         if given_up is not None and given_up():
             return audit.LIMIT, None
-        return ledger.highs(program, time_limit)
+        return _SOLVERS.ask(partial(ledger.highs, program, time_limit))
 
     return answer
 

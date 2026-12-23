@@ -403,3 +403,89 @@ async def test_the_two_tools_answer_a_call_from_python_which_has_no_context(tmp_
         "sha256": ledger.digest(folder / "releases" / "000001"),
         "files": texts(folder, 1),
     }
+
+
+# ----------------------------------------------------------------------------- the threads of the solver
+def solvers() -> set[threading.Thread]:
+    """The threads in which a server calls the solver, as far as any was started in this process."""
+    return {thread for thread in threading.enumerate() if thread.name.startswith("geniekit solver")}
+
+
+@pytest.mark.anyio
+async def test_the_solver_is_called_in_threads_that_never_end_and_not_in_the_thread_of_a_call(
+    tmp_path, monkeypatch
+):
+    make(tmp_path, MADE)
+    holding(tmp_path, first(), by_hand())
+    asked: list[threading.Thread] = []
+    worked: list[threading.Thread] = []
+    highs, request, audited = audit.highs, tables.Tables._request, tables.Tables._audit
+
+    def solver(program, time_limit):
+        asked.append(threading.current_thread())
+        return highs(program, time_limit)
+
+    def requesting(self, *given):
+        worked.append(threading.current_thread())
+        return request(self, *given)
+
+    def auditing(self, *given):
+        worked.append(threading.current_thread())
+        return audited(self, *given)
+
+    monkeypatch.setattr(ledger, "highs", solver)
+    monkeypatch.setattr(tables.Tables, "_request", requesting)
+    monkeypatch.setattr(tables.Tables, "_audit", auditing)
+    async with serving(ledgers=tmp_path, limit=LIMIT) as client:
+        assert (await answer(client, "request_table", **ASKED))["verdict"] == "pass"
+        assert await answer(client, "audit_cohort", cohort=SERVED) == AUDITED
+    # both audits put questions, and each tool did its work in a worker thread, as before
+    assert len(asked) > 4 and len(worked) == 2
+    assert threading.main_thread() not in worked and threading.main_thread() not in asked
+    # no question reached the solver in the thread of a call, which ends sooner or later
+    assert not set(asked) & set(worked)
+    # every question reached it in a thread of the server that stays: a daemon thread that still lives
+    assert set(asked) <= solvers()
+    assert all(thread.daemon and thread.is_alive() for thread in asked)
+    # a call from Python, which has no caller, is answered the same way
+    del asked[:]
+    rows = ((0, 1), (1, 1))  # the sum of two unknowns, each from 0 to 5
+    settled = audit.Program(keys=("a", "b"), lower=(0, 0), upper=(5, 5), rows=((rows, 3, 3),))
+    status, values = tables._solver(None)(settled, None)
+    assert status == audit.FEASIBLE and round(sum(values)) == 3
+    too_much = audit.Program(keys=("a", "b"), lower=(0, 0), upper=(5, 5), rows=((rows, 20, None),))
+    assert tables._solver(None)(too_much, None) == (audit.INFEASIBLE, None)
+    assert len(asked) == 2 and set(asked) <= solvers() and threading.current_thread() not in asked
+
+
+def test_the_threads_of_the_solver_take_questions_at_once_and_stay_for_the_next():
+    own = tables._Solvers()  # threads of its own, apart from those that the servers of the other tests share
+    inside, go = threading.Event(), threading.Event()
+    given: list = []
+
+    def slow():
+        inside.set()
+        return go.wait(WAIT), threading.current_thread()
+
+    asking = threading.Thread(target=lambda: given.append(own.ask(slow)), daemon=True)
+    asking.start()
+    assert inside.wait(WAIT)
+    # a second question does not wait behind the first: it is answered while that one is held back
+    quick = own.ask(threading.current_thread)
+    assert given == [] and own._started == 2
+    go.set()
+    asking.join(WAIT)
+    ((in_time, held),) = given
+    assert in_time is True and quick is not held and threading.current_thread() not in (quick, held)
+    assert {quick, held} <= solvers() and quick.daemon and held.daemon
+    # the thread that asked has ended, and the threads that answered have not
+    assert not asking.is_alive() and held.is_alive() and quick.is_alive()
+    # a later question goes to a thread that is free, and no thread is started for it
+    assert all(own.ask(threading.current_thread) in (quick, held) for _ in range(20))
+    assert own._started == 2
+    # what a question raises is raised for the one who asked, and its thread stays for the next question
+    for _ in range(4):
+        with pytest.raises(ZeroDivisionError):
+            own.ask(lambda: 1 / 0)
+    assert own.ask(lambda: 7) == 7
+    assert own._started == 2 and held.is_alive() and quick.is_alive()
