@@ -29,6 +29,10 @@ because the steps of an audit depend on the data. A caller that gives up stops t
 that the audit puts to its solver. From there on no question is put, and the audit is left open, as the
 package leaves one whose time has passed, so nothing enters the ledger for such a call. A request that puts
 no further question runs to its end, and its release is then in the ledger although no one received it.
+
+A server whose operator allows tasks answers such a call with a handle where it is still in work after a
+moment, for a client that supports that (:mod:`geniekit.server.tasks`). The work is the same. A call that
+may become a task is told nothing while it runs, and it is stopped through its task.
 """
 
 from __future__ import annotations
@@ -51,7 +55,7 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from ..aggregate import audit, ledger, model, release
-from . import views
+from . import tasks, views
 from .cohorts import IN_USE, NOT_MADE, WAIT, Cohorts, RefusedError
 from .metadata import ANNOTATIONS, _declared_only, _described
 from .settings import Settings
@@ -480,7 +484,7 @@ async def _timed(ctx: Context | None, work: Callable[[Callable[[], bool]], _Told
     value is the time in seconds since the call, taken as the number of the report times the interval, it
     has no total, and its message is :data:`WORKING`. So a report holds nothing that depends on the work,
     and it is tied to no step of the work, since the steps of an audit depend on the data. No report follows
-    the answer.
+    the answer. A call that the server may answer with a task gets no report at all.
 
     A caller gives up by canceling its call. The work is not interrupted: it learns of it where it asks, and
     is to end soon after. What it returns then reaches no one, and the call ends as a canceled one. What it
@@ -505,7 +509,7 @@ async def _timed(ctx: Context | None, work: Callable[[Callable[[], bool]], _Told
 
     failed: Exception | None = None
     async with anyio.create_task_group() as reports:
-        if ctx is not None:
+        if ctx is not None and not tasks.detached():
             reports.start_soon(report, ctx)
         try:
             told = await to_thread.run_sync(work, given_up)

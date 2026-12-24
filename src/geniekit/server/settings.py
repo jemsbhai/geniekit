@@ -44,6 +44,9 @@ _SERVED = {
 # how a message names the limit of a request for a table
 _LIMIT = "the limit of a request for a table"
 
+# how a message names the most tasks of a server
+_TASKS = "the most tasks that the server holds at one time"
+
 # how a message names a time of an audit
 _TIMES = {
     "within": "the time in which an audit has to be settled",
@@ -77,6 +80,12 @@ class Settings:
     a server without it offers no tool that writes. A ledger and a release are no place for such files, so
     this folder is neither of the two folders above, lies in neither and holds neither.
 
+    ``tasks`` is the most tasks that the server holds at one time. A task is a long call that the server
+    answers with a handle, which its caller polls (:mod:`geniekit.server.tasks`), and this part of a server
+    is experimental. The setting has no value where the operator gives none, and a server without it makes
+    no task: it answers every call inside its request. Only a call that reads a ledger can become a task,
+    so it is given only together with ``ledgers``.
+
     ``issuer``, ``resource`` and ``keys`` are the settings of the token check, which a server makes over
     HTTP. ``issuer`` is the address of the authorization server whose tokens the server takes, as a token
     names it. ``resource`` is the address under which clients reach the server, for which a token has to be
@@ -105,9 +114,10 @@ class Settings:
     these two and the three settings of the token check do nothing.
 
     Each of the three folders is the path of a folder that exists, and is held as a :class:`~pathlib.Path`.
-    Each of the two times is a positive number, and is held as a float. The limit is a whole number from 1
-    on, and is held as an int, and so is the port. A setting that cannot stand raises a ValueError. Each
-    further setting comes with the part of the server that uses it, as a field that is given by name.
+    Each of the two times is a positive number, and is held as a float. The limit and the number of tasks
+    are whole numbers from 1 on, each held as an int, and so is the port. A setting that cannot stand
+    raises a ValueError. Each further setting comes with the part of the server that uses it, as a field
+    that is given by name.
     """
 
     ledgers: Path | None = None
@@ -124,6 +134,7 @@ class Settings:
     port: int = 8000
     allowed_hosts: tuple[str, ...] = ()
     allowed_origins: tuple[str, ...] = ()
+    tasks: int | None = None
 
     def __post_init__(self) -> None:
         for name, words in _FOLDERS.items():
@@ -163,6 +174,17 @@ class Settings:
                     "ledger"
                 )
             object.__setattr__(self, "limit", int(self.limit))
+        if self.tasks is not None:
+            if isinstance(self.tasks, bool) or not isinstance(self.tasks, Integral):
+                raise TypeError(f"tasks must be a whole number of tasks, not {type(self.tasks).__name__}")
+            if self.tasks < 1:
+                raise ValueError(f"{_TASKS}, {self.tasks}, is not a whole number of tasks from 1 on")
+            if self.ledgers is None:
+                raise ValueError(
+                    f"{_TASKS} is given without {_FOLDERS['ledgers']}, and only a call that reads a ledger "
+                    "can become a task"
+                )
+            object.__setattr__(self, "tasks", int(self.tasks))
         if self.out is not None:
             for name in ("ledgers", "releases"):
                 other = getattr(self, name)

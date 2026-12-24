@@ -367,6 +367,7 @@ def cmd_mcp(args: argparse.Namespace) -> int:
             port=args.port,
             allowed_hosts=tuple(args.allowed_hosts or ()),
             allowed_origins=tuple(args.allowed_origins or ()),
+            tasks=args.tasks,
         )
         # a key set that cannot stand is found when the server is made, before anything is served
         return app.run(chosen)
@@ -629,6 +630,15 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="CELLS",
         help="the largest number of cells of a cohort that one request for a table may bring in; it has no "
         "default, and without it the server gives no table on demand",
+    )
+    pm.add_argument(
+        "--tasks",
+        type=int,
+        metavar="NUMBER",
+        help="the most tasks that the server holds at one time; with it the server may answer a long call "
+        "of a client that supports the Tasks extension of the protocol with a handle, which that client "
+        "polls; this part is experimental, it has no default, and without it every call is answered "
+        "inside its request; it needs --ledgers",
     )
     pm.add_argument(
         "--within",

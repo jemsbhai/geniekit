@@ -12,8 +12,10 @@ of these cohorts hold, which carry every count that a server tells, and the requ
 enters a release in a ledger), ``views`` (the table view, in which a host that shows MCP Apps shows a release
 as its tables), ``writes`` (the files that a server writes below the folder of its operator,
 each after the user has said yes), ``prompts`` (the requests in plain words that a user picks, and the
-completion of what the user fills in) and ``tokens`` (the check of the access token that a request over
-HTTP carries, and the scope that a tool asks of that token).
+completion of what the user fills in), ``tokens`` (the check of the access token that a request over
+HTTP carries, and the scope that a tool asks of that token) and ``tasks`` (a long call that is answered
+with a handle which its caller polls, for a client that supports the Tasks extension of the protocol; this
+part is experimental, and a server has it only where its operator allows tasks).
 """
 
 from .app import build, run

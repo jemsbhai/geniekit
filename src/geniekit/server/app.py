@@ -6,14 +6,15 @@ these settings allow, and :func:`instructions` gives what such a server tells a 
 subprocess, and the two exchange one JSON-RPC message per line. Over HTTP the server listens at an address
 of its machine, every message of a client is a request of its own, and no request is taken without an
 access token that the server can check. The call of a tool that asks for a scope of its own is refused there
-where the token lacks that scope. :func:`asgi` gives the server over HTTP as an ASGI app.
+where the token lacks that scope. :func:`asgi` gives the server over HTTP as an ASGI app. A server whose
+operator allows tasks holds the work of its tasks for as long as it serves.
 """
 
 from __future__ import annotations
 
 import contextlib
 import re
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -25,7 +26,7 @@ from pydantic import AnyHttpUrl
 from starlette.middleware import Middleware
 
 from .._version import __version__
-from . import cohorts, metadata, prompts, tables, tokens, views, writes
+from . import cohorts, metadata, prompts, tables, tasks, tokens, views, writes
 from .settings import _TOKENS, Settings
 
 if TYPE_CHECKING:
@@ -37,6 +38,7 @@ __all__ = [
     "WITH_LEDGERS",
     "WITH_LIMIT",
     "WITH_OUT",
+    "WITH_TASKS",
     "asgi",
     "build",
     "instructions",
@@ -88,6 +90,15 @@ WITH_OUT = (
     "names the folder and tells no count."
 )
 
+#: What a server whose operator allows tasks tells in addition.
+WITH_TASKS = (
+    "This server can answer a long call with a task, which is an experimental part of it. A client that "
+    "supports the Tasks extension of the protocol may get a handle in place of the answer of audit_cohort, "
+    "and of request_table where the server has that tool, when the call is still in work after a moment. "
+    "It asks for the state of the task under that handle until the task has ended, and finds the answer "
+    "of the tool there. Such a call reports no progress, and a task tells no count."
+)
+
 
 # the addresses on which a server listens that only its own machine reaches, and the names under which
 # that machine reaches itself, as a request names them
@@ -108,20 +119,28 @@ def instructions(settings: Settings | None = None) -> str:
         told.append(WITH_LIMIT)
     if settings.out is not None:
         told.append(WITH_OUT)
+    if settings.tasks is not None:
+        told.append(WITH_TASKS)
     return " ".join(told)
 
 
-def _shared(settings: Settings) -> Callable[[MCPServer], contextlib.AbstractAsyncContextManager[Settings]]:
+def _shared(
+    settings: Settings, held: Sequence[tasks.Tasks] = ()
+) -> Callable[[MCPServer], contextlib.AbstractAsyncContextManager[Settings]]:
     """What the handlers of a server share while it serves: its settings.
 
     The SDK calls the function that is returned when the server starts to serve, and hands what it gives to
     every call, in its context. So a function that the SDK runs for a tool finds the settings of the server
-    that was called, also where one process holds two servers.
+    that was called, also where one process holds two servers. ``held`` are the tasks of the server, whose
+    work is held from then on until the server stops serving.
     """
 
     @contextlib.asynccontextmanager
     async def serving(server: MCPServer) -> AsyncIterator[Settings]:
-        yield settings
+        async with contextlib.AsyncExitStack() as stack:
+            for each in held:
+                await stack.enter_async_context(each.running())
+            yield settings
 
     return serving
 
@@ -238,7 +257,9 @@ def build(settings: Settings | None = None) -> MCPServer:
     order, so that two servers with the same settings list the same of each in the same order. What needs
     a setting is there only where the setting was given. A tool that writes comes after the tools that read
     and after the one that asks for a table. A server that has a folder of ledgers has the table view
-    (:mod:`geniekit.server.views`), and it tells a client that it supports MCP Apps.
+    (:mod:`geniekit.server.views`), and it tells a client that it supports MCP Apps. A server whose operator
+    allows tasks tells a client that it supports MCP Tasks (:mod:`geniekit.server.tasks`): it adds no tool
+    and no resource for that, so the lists of a server stay as they are.
 
     A server whose transport is HTTP checks a token on every request that reaches it over HTTP, and a
     token needs the scope :data:`geniekit.server.tokens.READ` to reach it. The tools of
@@ -246,12 +267,14 @@ def build(settings: Settings | None = None) -> MCPServer:
     that cannot stand raises a ValueError here.
     """
     settings = Settings() if settings is None else settings
+    held = tasks.extensions(settings)
     server = _Server(
         NAME,
         instructions=instructions(settings),
         version=__version__,
-        lifespan=_shared(settings),
-        extensions=views.extensions(settings),
+        lifespan=_shared(settings, held),
+        extensions=[*views.extensions(settings), *held],
+        middleware=[tasks.listening] if held else None,
         **_checked(settings),
     )
     metadata.register(server)
